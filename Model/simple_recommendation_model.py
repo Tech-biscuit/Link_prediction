@@ -5,25 +5,38 @@ from datetime import datetime
 from math import radians, cos, sin, asin, sqrt
 
 # Load all necessary data files
-def load_data():
-    # Load member data
-    members_df = pd.read_csv('meta_members.csv')
-    
+def load_data(data_dir=None):
+    """
+    Load all necessary data files
+    """
+    import os
+
+    # Default to parent directory/Dataset if not specified
+    if data_dir is None:
+        # Go up one level from the current directory, then into Dataset
+        data_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'Dataset')
+
+    # Print the directory we're using for debugging
+    print(f"Loading data from: {data_dir}")
+
+    # Load member data - using the exact filenames from your directory
+    members_df = pd.read_csv(os.path.join(data_dir, 'meta_members.csv'))
+
     # Load events data
-    events_df = pd.read_csv('meta_events.csv')
-    
+    events_df = pd.read_csv(os.path.join(data_dir, 'meta_events.csv'))
+
     # Load groups data
-    groups_df = pd.read_csv('meta_groups.csv')
-    
+    groups_df = pd.read_csv(os.path.join(data_dir, 'meta_groups.csv'))
+
     # Load RSVPs data
-    rsvps_df = pd.read_csv('rsvps.csv')
-    
+    rsvps_df = pd.read_csv(os.path.join(data_dir, 'rsvps.csv'))
+
     # Load member edges (social connections)
-    member_edges_df = pd.read_csv('member_edges_sampled.csv')
-    
+    member_edges_df = pd.read_csv(os.path.join(data_dir, 'member_edges_sampled.csv'))
+
     # Load member-to-group edges
-    member_group_df = pd.read_csv('member_to_group_edges.csv')
-    
+    member_group_df = pd.read_csv(os.path.join(data_dir, 'member_to_group_edges.csv'))
+
     return members_df, events_df, groups_df, rsvps_df, member_edges_df, member_group_df
 
 # Create social network graph

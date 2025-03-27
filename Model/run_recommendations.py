@@ -16,8 +16,7 @@ print(f"[{time.time() - start_time:.2f}s] Social network created!")
 
 print(f"[{time.time() - start_time:.2f}s] Building user profiles (this can take several minutes)...")
 user_profiles = create_user_profiles(members_df, rsvps_df, events_df, groups_df, member_group_df)
-print(f"[{time.time() - start_time:."
-      f"2f}s] User profiles built!")
+print(f"[{time.time() - start_time:.2f}s] User profiles built!")
 
 # Replace with a user ID from your dataset
 user_id = 8386  # Using the user "Tim" from Nashville as an example
