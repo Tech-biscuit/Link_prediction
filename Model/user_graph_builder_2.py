@@ -314,8 +314,8 @@ def main():
     Main function to build and analyze the user-user graph.
     """
     # File paths
-    members_file = '/Users/Tim/PycharmProjects/automatic-octo-broccoli/Dataset/meta_members.csv'
-    edges_file = '/Users/Tim/PycharmProjects/automatic-octo-broccoli/Dataset/member_edges.csv'
+    members_file = '/Dataset/Nashville Meetup/meta_members.csv'
+    edges_file = '/Dataset/Nashville Meetup/member_edges.csv'
     
     # Build the graph
     print("Building user-user graph...")
