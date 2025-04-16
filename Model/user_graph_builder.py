@@ -2,17 +2,18 @@ import networkx as nx
 import pandas as pd
 import matplotlib.pyplot as plt
 import numpy as np
+from tqdm import tqdm
 
-def build_user_user_graph(members_file, edges_file):
+def build_user_user_graph(users_file, user_friends_file):
     """
     Build an undirected, weighted user-user graph using NetworkX.
     
     Parameters:
     -----------
-    members_file : str
-        Path to the metamembers.csv file containing user data
-    edges_file : str
-        Path to the member_edges_sampled.csv file containing edge data
+    users_file : str
+        Path to the users.csv file containing user data
+    user_friends_file : str
+        Path to the user_friends.csv file containing friendship data
         
     Returns:
     --------
@@ -22,53 +23,80 @@ def build_user_user_graph(members_file, edges_file):
     # Step 1: Initialize a NetworkX Graph
     G = nx.Graph()
     
-    # Step 2: Load user data from meta_members.csv
+    # Step 2: Load user data from users.csv
     try:
-        members_df = pd.read_csv(members_file)
-        print(f"Loaded {len(members_df)} user records from {members_file}")
+        users_df = pd.read_csv(users_file)
+        print(f"Loaded {len(users_df)} user records from {users_file}")
     except Exception as e:
-        print(f"Error loading members file: {e}")
+        print(f"Error loading users file: {e}")
         return G
     
     # Step 3: Add nodes to the graph with attributes
-    for _, row in members_df.iterrows():
-        member_id = row['member_id']
+    for _, row in tqdm(users_df.iterrows(), total=len(users_df), desc="Adding nodes"):
+        user_id = row['user_id']
+        
+        # Extract longitude and latitude from location (if available)
+        lat, lon = None, None
+        if pd.notna(row.get('location')):
+            # This is a simplistic approach - you might need to geocode locations
+            # or adjust based on your location format
+            location = row['location']
         
         # Create a dictionary of attributes for this node
         attributes = {
-            'name': row['name'] if pd.notna(row['name']) else '',
-            'hometown': row['hometown'] if pd.notna(row['hometown']) else '',
-            'city': row['city'] if pd.notna(row['city']) else '',
-            'state': row['state'] if pd.notna(row['state']) else '',
-            'lat': row['lat'] if pd.notna(row['lat']) else None,
-            'lon': row['lon'] if pd.notna(row['lon']) else None
+            'locale': row['locale'] if pd.notna(row.get('locale')) else '',
+            'birthyear': row['birthyear'] if pd.notna(row.get('birthyear')) else '',
+            'gender': row['gender'] if pd.notna(row.get('gender')) else '',
+            'joinedAt': row['joinedAt'] if pd.notna(row.get('joinedAt')) else '',
+            'location': row['location'] if pd.notna(row.get('location')) else '',
+            'timezone': row['timezone'] if pd.notna(row.get('timezone')) else None
         }
         
         # Add the node with its attributes
-        G.add_node(member_id, **attributes)
+        G.add_node(user_id, **attributes)
     
-    # Step 4: Load edge data from member_edges_sampled.csv
+    # Step 4: Load friendship data from user_friends.csv
     try:
-        edges_df = pd.read_csv(edges_file)
-        print(f"Loaded {len(edges_df)} edge records from {edges_file}")
+        user_friends_df = pd.read_csv(user_friends_file)
+        print(f"Loaded {len(user_friends_df)} friendship records from {user_friends_file}")
     except Exception as e:
-        print(f"Error loading edges file: {e}")
+        print(f"Error loading user friends file: {e}")
         return G
     
-    # Step 5: Add edges to the graph with weights
-    for _, row in edges_df.iterrows():
-        member1 = row['member1']
-        member2 = row['member2']
-        weight = row['weight']
+    # Step 5: Add edges to the graph based on friendships
+    for _, row in tqdm(user_friends_df.iterrows(), total=len(user_friends_df), desc="Adding edges"):
+        user = row['user']
         
-        # Optional: Add nodes if they don't exist (in case of data mismatch)
-        if member1 not in G:
-            G.add_node(member1)
-        if member2 not in G:
-            G.add_node(member2)
+        # Skip if no friends (empty cell or NaN)
+        if pd.isna(row.get('friends')) or row['friends'].strip() == '':
+            continue
+            
+        # Parse the space-delimited list of friend IDs
+        try:
+            friends = list(map(int, row['friends'].split()))
+        except Exception as e:
+            print(f"Error parsing friends for user {user}: {e}")
+            continue
         
-        # Add the edge with its weight
-        G.add_edge(member1, member2, weight=weight)
+        # Add edges for each friendship
+        for friend in friends:
+            # Skip if trying to add edge to self
+            if user == friend:
+                continue
+                
+            # Add nodes if they don't exist (in case of data mismatch)
+            if user not in G:
+                G.add_node(user)
+            if friend not in G:
+                G.add_node(friend)
+            
+            # Check if edge already exists to update weight
+            if G.has_edge(user, friend):
+                # Increment weight if friendship is mentioned again (shouldn't happen in this dataset)
+                G[user][friend]['weight'] += 1
+            else:
+                # Add new edge with weight 1
+                G.add_edge(user, friend, weight=1)
     
     # Step 6: Clean up the graph
     # Remove self-loops
@@ -139,6 +167,21 @@ def analyze_graph(G):
             print(f"  Maximum weighted degree: {max(weighted_degrees) if weighted_degrees else 0}")
         except Exception as e:
             print(f"  Error calculating weighted degree statistics: {e}")
+        
+        # Calculate additional metrics
+        try:
+            # Sample a subset of nodes for clustering coefficient calculation (for performance)
+            if G.number_of_nodes() > 1000:
+                sample_size = min(1000, G.number_of_nodes())
+                sampled_nodes = list(G.nodes())[:sample_size]
+                clustering_coef = nx.clustering(G.subgraph(sampled_nodes))
+                avg_clustering = sum(clustering_coef.values()) / len(clustering_coef)
+                print(f"  Average clustering coefficient (sampled): {avg_clustering:.4f}")
+            else:
+                avg_clustering = nx.average_clustering(G)
+                print(f"  Average clustering coefficient: {avg_clustering:.4f}")
+        except Exception as e:
+            print(f"  Error calculating clustering coefficient: {e}")
 
 
 def visualize_dense_subgraph(G, output_file=None, sample_size=1000):
@@ -239,7 +282,6 @@ def visualize_dense_subgraph(G, output_file=None, sample_size=1000):
     print("Drawing graph...")
 
     # Draw edges with transparency based on weight
-    # Fixed: Correct unpacking of edge tuples
     for (u, v), w in zip(G_sample.edges(), edge_widths):
         nx.draw_networkx_edges(
             G_sample, pos,
@@ -291,6 +333,7 @@ def save_graph(G, output_file):
     """
     try:
         # Determine file format based on extension
+        import os
         _, ext = os.path.splitext(output_file)
         
         if ext.lower() == '.gexf':
@@ -313,25 +356,27 @@ def main():
     """
     Main function to build and analyze the user-user graph.
     """
-    # File paths
-    members_file = '/Dataset/Nashville Meetup/meta_members.csv'
-    edges_file = '/Dataset/Nashville Meetup/member_edges.csv'
+    # File paths - adjust as needed for your environment
+    users_file = '/Users/Tim/PycharmProjects/automatic-octo-broccoli/Dataset/event-recommendation-engine-challenge/untitled folder/users.csv'
+    user_friends_file = '/Users/Tim/PycharmProjects/automatic-octo-broccoli/Dataset/event-recommendation-engine-challenge/untitled folder/user_friends.csv'
     
     # Build the graph
     print("Building user-user graph...")
-    user_graph = build_user_user_graph(members_file, edges_file)
+    user_graph = build_user_user_graph(users_file, user_friends_file)
     
     # Analyze the graph
     print("\nAnalyzing the graph...")
     analyze_graph(user_graph)
     
     # Visualize a sample of the graph
-    visualize_dense_subgraph(user_graph, output_file='user_graph.png', sample_size=100)
+    visualize_dense_subgraph(user_graph, output_file='../../../Downloads/user_graph.png', sample_size=200)
+    
+    # Save the graph for later use
+    save_graph(user_graph, 'user_graph.gexf')
     
     print("\nGraph building and analysis complete!")
     
     return user_graph
 
 if __name__ == "__main__":
-    import os
     main()
