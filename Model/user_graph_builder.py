@@ -4,25 +4,26 @@ import matplotlib.pyplot as plt
 import numpy as np
 from tqdm import tqdm
 
+
 def build_user_user_graph(users_file, user_friends_file):
     """
-    Build an undirected, weighted user-user graph using NetworkX.
-    
+    Build an undirected user-user graph using NetworkX.
+
     Parameters:
     -----------
     users_file : str
         Path to the users.csv file containing user data
     user_friends_file : str
         Path to the user_friends.csv file containing friendship data
-        
+
     Returns:
     --------
     networkx.Graph
-        An undirected, weighted graph representing user connections
+        An undirected graph representing user connections
     """
     # Step 1: Initialize a NetworkX Graph
     G = nx.Graph()
-    
+
     # Step 2: Load user data from users.csv
     try:
         users_df = pd.read_csv(users_file)
@@ -30,18 +31,11 @@ def build_user_user_graph(users_file, user_friends_file):
     except Exception as e:
         print(f"Error loading users file: {e}")
         return G
-    
+
     # Step 3: Add nodes to the graph with attributes
     for _, row in tqdm(users_df.iterrows(), total=len(users_df), desc="Adding nodes"):
         user_id = row['user_id']
-        
-        # Extract longitude and latitude from location (if available)
-        lat, lon = None, None
-        if pd.notna(row.get('location')):
-            # This is a simplistic approach - you might need to geocode locations
-            # or adjust based on your location format
-            location = row['location']
-        
+
         # Create a dictionary of attributes for this node
         attributes = {
             'locale': row['locale'] if pd.notna(row.get('locale')) else '',
@@ -51,10 +45,10 @@ def build_user_user_graph(users_file, user_friends_file):
             'location': row['location'] if pd.notna(row.get('location')) else '',
             'timezone': row['timezone'] if pd.notna(row.get('timezone')) else None
         }
-        
+
         # Add the node with its attributes
         G.add_node(user_id, **attributes)
-    
+
     # Step 4: Load friendship data from user_friends.csv
     try:
         user_friends_df = pd.read_csv(user_friends_file)
@@ -62,54 +56,50 @@ def build_user_user_graph(users_file, user_friends_file):
     except Exception as e:
         print(f"Error loading user friends file: {e}")
         return G
-    
+
     # Step 5: Add edges to the graph based on friendships
     for _, row in tqdm(user_friends_df.iterrows(), total=len(user_friends_df), desc="Adding edges"):
         user = row['user']
-        
+
         # Skip if no friends (empty cell or NaN)
         if pd.isna(row.get('friends')) or row['friends'].strip() == '':
             continue
-            
+
         # Parse the space-delimited list of friend IDs
         try:
             friends = list(map(int, row['friends'].split()))
         except Exception as e:
             print(f"Error parsing friends for user {user}: {e}")
             continue
-        
+
         # Add edges for each friendship
         for friend in friends:
             # Skip if trying to add edge to self
             if user == friend:
                 continue
-                
+
             # Add nodes if they don't exist (in case of data mismatch)
             if user not in G:
                 G.add_node(user)
             if friend not in G:
                 G.add_node(friend)
-            
-            # Check if edge already exists to update weight
-            if G.has_edge(user, friend):
-                # Increment weight if friendship is mentioned again (shouldn't happen in this dataset)
-                G[user][friend]['weight'] += 1
-            else:
-                # Add new edge with weight 1
-                G.add_edge(user, friend, weight=1)
-    
+
+            # Simply add the edge - no need to check for duplicates or add weights
+            G.add_edge(user, friend)
+
     # Step 6: Clean up the graph
     # Remove self-loops
     self_loops = list(nx.selfloop_edges(G))
     G.remove_edges_from(self_loops)
     print(f"Removed {len(self_loops)} self-loops from the graph")
-    
+
     return G
+
 
 def analyze_graph(G):
     """
     Perform basic analysis on the graph to ensure it was created correctly.
-    
+
     Parameters:
     -----------
     G : networkx.Graph
@@ -118,38 +108,36 @@ def analyze_graph(G):
     print(f"\nGraph Information:")
     print(f"Number of nodes: {G.number_of_nodes()}")
     print(f"Number of edges: {G.number_of_edges()}")
-    
+
     if G.number_of_nodes() > 0:
         # Print information about a sample node
         sample_node = list(G.nodes())[0]
         print(f"\nSample node (ID: {sample_node}) attributes:")
         for key, value in G.nodes[sample_node].items():
             print(f"  {key}: {value}")
-    
+
     if G.number_of_edges() > 0:
         # Print information about a sample edge
         sample_edge = list(G.edges())[0]
-        print(f"\nSample edge {sample_edge} attributes:")
-        for key, value in G.edges[sample_edge].items():
-            print(f"  {key}: {value}")
-    
+        print(f"\nSample edge {sample_edge}")
+
     # Calculate basic graph metrics
     if G.number_of_nodes() > 0:
         print("\nGraph metrics:")
-        
+
         # Graph connectivity
         try:
             is_connected = nx.is_connected(G)
             print(f"  Is connected: {is_connected}")
-            
+
             # Get the largest connected component if the graph is not connected
             if not is_connected:
                 largest_cc = max(nx.connected_components(G), key=len)
                 print(f"  Largest connected component size: {len(largest_cc)} nodes "
-                      f"({len(largest_cc)/G.number_of_nodes()*100:.2f}% of all nodes)")
+                      f"({len(largest_cc) / G.number_of_nodes() * 100:.2f}% of all nodes)")
         except Exception as e:
             print(f"  Error calculating connectivity: {e}")
-        
+
         # Calculate degree statistics
         try:
             degrees = [d for _, d in G.degree()]
@@ -158,16 +146,7 @@ def analyze_graph(G):
             print(f"  Maximum degree: {max(degrees) if degrees else 0}")
         except Exception as e:
             print(f"  Error calculating degree statistics: {e}")
-        
-        # Calculate weighted degree statistics
-        try:
-            weighted_degrees = [d for _, d in G.degree(weight='weight')]
-            avg_weighted_degree = sum(weighted_degrees) / len(weighted_degrees) if weighted_degrees else 0
-            print(f"  Average weighted degree: {avg_weighted_degree:.2f}")
-            print(f"  Maximum weighted degree: {max(weighted_degrees) if weighted_degrees else 0}")
-        except Exception as e:
-            print(f"  Error calculating weighted degree statistics: {e}")
-        
+
         # Calculate additional metrics
         try:
             # Sample a subset of nodes for clustering coefficient calculation (for performance)
@@ -226,18 +205,16 @@ def visualize_dense_subgraph(G, output_file=None, sample_size=1000):
     print(f"Adding up to {neighbors_per_hub} neighbors per hub")
 
     for hub in hub_nodes:
-        # Get this hub's neighbors, sorted by their degree
+        # Get this hub's neighbors
         hub_neighbors = list(G.neighbors(hub))
         if not hub_neighbors:
             continue
 
-        # Sort neighbors by weight of connection to this hub
-        weighted_neighbors = [(n, G[hub][n].get('weight', 1)) for n in hub_neighbors
-                              if n not in sample_nodes]
-        weighted_neighbors.sort(key=lambda x: x[1], reverse=True)
+        # Add neighbors that aren't already in the sample
+        new_neighbors = [n for n in hub_neighbors if n not in sample_nodes]
 
-        # Add top neighbors
-        for neighbor, _ in weighted_neighbors[:neighbors_per_hub]:
+        # Add up to neighbors_per_hub neighbors
+        for neighbor in new_neighbors[:neighbors_per_hub]:
             sample_nodes.add(neighbor)
             if len(sample_nodes) >= sample_size:
                 break
@@ -268,28 +245,16 @@ def visualize_dense_subgraph(G, output_file=None, sample_size=1000):
     # Calculate node sizes based on degree
     node_sizes = [20 + 5 * degrees[n] ** 0.5 for n in G_sample.nodes()]
 
-    # Get edge weights for edge thickness
-    edge_weights = [G_sample[u][v].get('weight', 1) for u, v in G_sample.edges()]
-
-    # Normalize weights for better visualization
-    if edge_weights:
-        max_weight = max(edge_weights)
-        edge_widths = [0.5 + 2.0 * w / max_weight for w in edge_weights]
-    else:
-        edge_widths = [1.0]
-
-    # Draw the graph
+    # Draw the graph with uniform edge thickness
     print("Drawing graph...")
 
-    # Draw edges with transparency based on weight
-    for (u, v), w in zip(G_sample.edges(), edge_widths):
-        nx.draw_networkx_edges(
-            G_sample, pos,
-            edgelist=[(u, v)],
-            width=w,
-            alpha=0.6,
-            edge_color='gray'
-        )
+    # Draw edges with uniform thickness
+    nx.draw_networkx_edges(
+        G_sample, pos,
+        width=1.0,
+        alpha=0.6,
+        edge_color='gray'
+    )
 
     # Draw nodes
     nx.draw_networkx_nodes(
@@ -320,10 +285,11 @@ def visualize_dense_subgraph(G, output_file=None, sample_size=1000):
 
     return G_sample  # Return the sample graph for potential further analysis
 
+
 def save_graph(G, output_file):
     """
     Save the graph to a file.
-    
+
     Parameters:
     -----------
     G : networkx.Graph
@@ -335,7 +301,7 @@ def save_graph(G, output_file):
         # Determine file format based on extension
         import os
         _, ext = os.path.splitext(output_file)
-        
+
         if ext.lower() == '.gexf':
             nx.write_gexf(G, output_file)
         elif ext.lower() == '.graphml':
@@ -347,10 +313,11 @@ def save_graph(G, output_file):
         else:
             # Default to GEXF if extension not recognized
             nx.write_gexf(G, output_file)
-        
+
         print(f"Graph saved to {output_file}")
     except Exception as e:
         print(f"Error saving graph: {e}")
+
 
 def main():
     """
@@ -359,24 +326,25 @@ def main():
     # File paths - adjust as needed for your environment
     users_file = '/Users/Tim/PycharmProjects/automatic-octo-broccoli/Dataset/event-recommendation-engine-challenge/untitled folder/users.csv'
     user_friends_file = '/Users/Tim/PycharmProjects/automatic-octo-broccoli/Dataset/event-recommendation-engine-challenge/untitled folder/user_friends.csv'
-    
+
     # Build the graph
     print("Building user-user graph...")
     user_graph = build_user_user_graph(users_file, user_friends_file)
-    
+
     # Analyze the graph
     print("\nAnalyzing the graph...")
     analyze_graph(user_graph)
-    
+
     # Visualize a sample of the graph
     visualize_dense_subgraph(user_graph, output_file='../../../Downloads/user_graph.png', sample_size=200)
-    
+
     # Save the graph for later use
     save_graph(user_graph, 'user_graph.gexf')
-    
+
     print("\nGraph building and analysis complete!")
-    
+
     return user_graph
+
 
 if __name__ == "__main__":
     main()

@@ -2,7 +2,7 @@ import os
 import random
 from collections import defaultdict
 
-def snowball_sample_user_friends(input_file, output_file, target_size_mb=30, num_seeds=100):
+def snowball_sample_user_friends(user_friends, output_file, target_size_mb=30, num_seeds=10000):
     """
     Sample user_friends.csv using snowball sampling to get a representative network sample.
     
@@ -147,15 +147,15 @@ def snowball_sample_user_friends(input_file, output_file, target_size_mb=30, num
 
 if __name__ == "__main__":
     # Configure these paths for your environment
-    input_file = 'user_friends.csv'
-    output_file = 'user_friends_sampled.csv'
+    input_file = '/Users/Tim/PycharmProjects/automatic-octo-broccoli/Dataset/event-recommendation-engine-challenge/untitled folder/user_friends.csv'
+    output_file = '/Users/Tim/PycharmProjects/automatic-octo-broccoli/Dataset/event-recommendation-engine-challenge/untitled folder/sampled_user_friends.csv'
     
     # Run the sampling
     snowball_sample_user_friends(
         input_file, 
         output_file, 
         target_size_mb=30, 
-        num_seeds=100
+        num_seeds=10000
     )
     
     print("Sampling complete!")
