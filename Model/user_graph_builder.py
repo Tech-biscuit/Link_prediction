@@ -3,6 +3,7 @@ import pandas as pd
 import matplotlib.pyplot as plt
 import numpy as np
 from tqdm import tqdm
+import pickle  # Add pickle import
 
 
 def build_user_user_graph(users_file, user_friends_file):
@@ -37,13 +38,14 @@ def build_user_user_graph(users_file, user_friends_file):
         user_id = row['user_id']
 
         # Create a dictionary of attributes for this node
+        # FIXED: Convert None to empty string or 0 for timezone
         attributes = {
             'locale': row['locale'] if pd.notna(row.get('locale')) else '',
             'birthyear': row['birthyear'] if pd.notna(row.get('birthyear')) else '',
             'gender': row['gender'] if pd.notna(row.get('gender')) else '',
             'joinedAt': row['joinedAt'] if pd.notna(row.get('joinedAt')) else '',
             'location': row['location'] if pd.notna(row.get('location')) else '',
-            'timezone': row['timezone'] if pd.notna(row.get('timezone')) else None
+            'timezone': row['timezone'] if pd.notna(row.get('timezone')) else 0  # Use 0 instead of None
         }
 
         # Add the node with its attributes
@@ -288,7 +290,7 @@ def visualize_dense_subgraph(G, output_file=None, sample_size=1000):
 
 def save_graph(G, output_file):
     """
-    Save the graph to a file.
+    Save the graph to a file using pickle format.
 
     Parameters:
     -----------
@@ -298,22 +300,10 @@ def save_graph(G, output_file):
         Path to save the graph
     """
     try:
-        # Determine file format based on extension
-        import os
-        _, ext = os.path.splitext(output_file)
-
-        if ext.lower() == '.gexf':
-            nx.write_gexf(G, output_file)
-        elif ext.lower() == '.graphml':
-            nx.write_graphml(G, output_file)
-        elif ext.lower() == '.gml':
-            nx.write_gml(G, output_file)
-        elif ext.lower() == '.edgelist':
-            nx.write_edgelist(G, output_file)
-        else:
-            # Default to GEXF if extension not recognized
-            nx.write_gexf(G, output_file)
-
+        # FIXED: Use pickle instead of other formats for compatibility with social_event_ranker.py
+        import pickle
+        with open(output_file, 'wb') as f:
+            pickle.dump(G, f)
         print(f"Graph saved to {output_file}")
     except Exception as e:
         print(f"Error saving graph: {e}")
@@ -327,6 +317,9 @@ def main():
     users_file = '/Users/Tim/PycharmProjects/automatic-octo-broccoli/Dataset/event-recommendation-engine-challenge/untitled folder/users.csv'
     user_friends_file = '/Users/Tim/PycharmProjects/automatic-octo-broccoli/Dataset/event-recommendation-engine-challenge/untitled folder/user_friends.csv'
 
+    # Set the output file path to match exactly what social_event_ranker.py expects
+    output_file = '/Users/Tim/PycharmProjects/automatic-octo-broccoli/Dataset/event-recommendation-engine-challenge/untitled folder/user_graph.gpickle'
+
     # Build the graph
     print("Building user-user graph...")
     user_graph = build_user_user_graph(users_file, user_friends_file)
@@ -338,8 +331,8 @@ def main():
     # Visualize a sample of the graph
     visualize_dense_subgraph(user_graph, output_file='../../../Downloads/user_graph.png', sample_size=200)
 
-    # Save the graph for later use
-    save_graph(user_graph, 'user_graph.gexf')
+    # Save the graph for later use - FIXED: save to the correct path with pickle format
+    save_graph(user_graph, output_file)
 
     print("\nGraph building and analysis complete!")
 

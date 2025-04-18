@@ -199,7 +199,9 @@ def extract_attendee_lists(event_attendees_file, filtered_events):
     print(f"Loading attendee data from {event_attendees_file}...")
 
     # Convert filtered event IDs to strings and create a set for faster lookup
+    # We know from filtered_events that it uses 'event_id'
     filtered_event_ids = set(filtered_events['event_id'].astype(str))
+    print(f"Looking for {len(filtered_event_ids)} filtered events")
 
     # Initialize the result dictionary
     event_attendees = {}
@@ -211,15 +213,17 @@ def extract_attendee_lists(event_attendees_file, filtered_events):
         chunks_read = 0
         relevant_events_found = 0
 
+        # We know from diagnostics that the CSV uses 'event' as column name
         for chunk in pd.read_csv(event_attendees_file, chunksize=chunk_size):
             chunks_read += 1
 
             # Filter the chunk to only include events that passed our filtering
-            chunk = chunk[chunk['event_id'].astype(str).isin(filtered_event_ids)]
+            # Map from 'event' column in CSV to 'event_id' in filtered_events
+            chunk = chunk[chunk['event'].astype(str).isin(filtered_event_ids)]
 
             # Process each relevant event
             for _, row in chunk.iterrows():
-                event_id = str(row['event_id'])
+                event_id = str(row['event'])
                 relevant_events_found += 1
 
                 # Initialize sets for different attendee types
@@ -244,7 +248,9 @@ def extract_attendee_lists(event_attendees_file, filtered_events):
                 print(f"  Processed {chunks_read} chunks, found {relevant_events_found} relevant events")
 
     except Exception as e:
+        import traceback
         print(f"Error processing attendee data: {e}")
+        print(f"Traceback: {traceback.format_exc()}")
         # Return what we've processed so far
         return event_attendees
 
