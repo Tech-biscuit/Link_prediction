@@ -146,21 +146,39 @@ def estimate_optimal_beta(G, sample_size=1000):
             print(f"Error computing exact eigenvalue: {e}")
             print("Falling back to estimation...")
 
-    # For large graphs, estimate using a sample
+    # For large graphs, use a more efficient sampling method
     print(f"Estimating using a sample of {sample_size} nodes...")
 
-    # Sample nodes, biased toward high-degree nodes
-    degrees = dict(G.degree())
+    # OPTIMIZED: Sample nodes more efficiently
     nodes = list(G.nodes())
 
-    # Probability proportional to degree
-    if sum(degrees.values()) > 0:
-        probs = [degrees[n] / sum(degrees.values()) for n in nodes]
-        sample_nodes = np.random.choice(nodes, size=min(sample_size, len(nodes)),
-                                        p=probs, replace=False)
+    # For very large graphs, use uniform sampling instead of degree-weighted
+    # to avoid memory issues
+    if G.number_of_nodes() > 1000000:
+        print("Using uniform sampling due to large graph size")
+        sample_nodes = np.random.choice(nodes, size=min(sample_size, len(nodes)), replace=False)
     else:
-        sample_nodes = np.random.choice(nodes, size=min(sample_size, len(nodes)),
-                                        replace=False)
+        # Efficient degree-based sampling
+        degrees = dict(G.degree())
+        total_degree = sum(degrees.values())  # Calculate sum only once
+
+        if total_degree > 0:
+            # Sample with replacement and then deduplicate to handle potential duplicates
+            # This is more memory efficient than creating a probability list for all nodes
+            sampled = []
+            while len(sampled) < min(sample_size, len(nodes)):
+                # Sample one node at a time with probability proportional to degree
+                idx = np.random.randint(0, len(nodes))
+                node = nodes[idx]
+                if np.random.random() < degrees[node] / (2 * total_degree / len(nodes)):
+                    if node not in sampled:
+                        sampled.append(node)
+            sample_nodes = sampled
+        else:
+            # Fallback to uniform sampling if all degrees are zero
+            sample_nodes = np.random.choice(nodes, size=min(sample_size, len(nodes)), replace=False)
+
+    print(f"Sampled {len(sample_nodes)} nodes")
 
     # Create a subgraph with the sampled nodes
     G_sample = G.subgraph(sample_nodes)
@@ -178,7 +196,6 @@ def estimate_optimal_beta(G, sample_size=1000):
         print(f"Error in eigenvalue estimation: {e}")
         print("Using default beta = 0.005")
         return 0.005  # Default fallback
-
 
 def extract_attendee_lists(event_attendees_file, filtered_events):
     """
