@@ -1,16 +1,17 @@
 """
-Katz algorithm implementation for link prediction.
+Katz algorithm implementation for link prediction with improved eigenvalue estimation.
 
 This module implements the Katz algorithm for link prediction, which
 computes scores based on paths of varying lengths between nodes.
 """
 
 import time
-import networkx as nx  # Added missing import
-import scipy.sparse  # Added missing import
-import scipy.sparse.linalg  # Added explicit import
-from collections import defaultdict
+import networkx as nx
+import scipy.sparse
+import scipy.sparse.linalg
+from collections import defaultdict, deque
 import numpy as np
+import random
 from .base import LinkPredictor
 
 
@@ -154,16 +155,19 @@ class KatzPredictor(LinkPredictor):
         Estimate an appropriate value for beta based on the graph structure.
 
         Beta should be < 1/λ_max where λ_max is the largest eigenvalue of the adjacency matrix.
-        For large graphs, we estimate this using power iteration on a sample.
+        Uses smart sampling to create a connected subgraph for accurate eigenvalue estimation.
 
         Parameters:
         -----------
         graph : networkx.Graph
             The graph to optimize parameters for
         sample_size : int, optional
-            Number of nodes to sample for eigenvalue estimation
+            Target number of nodes to sample for eigenvalue estimation
         **kwargs : dict
-            Additional parameters for optimization
+            Additional parameters for optimization including:
+            - verbose: bool, whether to print verbose output
+            - max_attempts: int, maximum sampling attempts
+            - min_edges_ratio: float, minimum ratio of edges to nodes required
 
         Returns:
         --------
@@ -171,15 +175,17 @@ class KatzPredictor(LinkPredictor):
             Dictionary containing optimized parameters (including 'beta')
         """
         verbose = kwargs.get('verbose', False)
+        max_attempts = kwargs.get('max_attempts', 3)
+        min_edges_ratio = kwargs.get('min_edges_ratio', 1.0)  # Minimum avg degree of 2
 
         if verbose:
-            print("Estimating optimal beta parameter...")
+            print("Estimating optimal beta parameter with improved sampling...")
 
         # For small graphs, compute the exact largest eigenvalue
         if graph.number_of_nodes() <= 5000:
             try:
                 if verbose:
-                    print("Computing exact largest eigenvalue...")
+                    print("Computing exact largest eigenvalue (graph is small enough)...")
                 A = scipy.sparse.csr_matrix(nx.adjacency_matrix(graph).astype(float))
                 lambda_max = scipy.sparse.linalg.eigs(A, k=1, return_eigenvectors=False)[0].real
                 beta = 0.9 / lambda_max  # Set beta to 90% of the theoretical maximum
@@ -192,62 +198,168 @@ class KatzPredictor(LinkPredictor):
             except Exception as e:
                 if verbose:
                     print(f"Error computing exact eigenvalue: {e}")
-                    print("Falling back to estimation...")
+                    print("Falling back to smart sampling approach...")
 
-        # For large graphs, use a more efficient sampling method
+        # Smart sampling approach for large graphs
+        for attempt in range(max_attempts):
+            if verbose:
+                print(f"Sampling attempt {attempt+1}/{max_attempts}...")
+
+            # Sample using the improved method
+            sampled_subgraph = self._smart_sample_subgraph(graph, sample_size, verbose=verbose)
+
+            # Check if we have a valid subgraph
+            if sampled_subgraph.number_of_nodes() < 2:
+                if verbose:
+                    print("Sampled subgraph is too small, trying again...")
+                continue
+
+            n_edges = sampled_subgraph.number_of_edges()
+            n_nodes = sampled_subgraph.number_of_nodes()
+
+            if n_edges < n_nodes * min_edges_ratio:
+                if verbose:
+                    print(f"Sampled subgraph has too few edges ({n_edges} edges for {n_nodes} nodes), trying again...")
+                continue
+
+            # Compute eigenvalue for the sampled subgraph
+            try:
+                if verbose:
+                    print(f"Computing eigenvalue for subgraph with {n_nodes} nodes and {n_edges} edges...")
+
+                A = scipy.sparse.csr_matrix(nx.adjacency_matrix(sampled_subgraph).astype(float))
+
+                # Use a non-zero starting vector (all ones)
+                v0 = np.ones(n_nodes)
+
+                lambda_max = scipy.sparse.linalg.eigs(A, k=1, v0=v0, return_eigenvectors=False)[0].real
+                beta = 0.9 / lambda_max
+
+                if verbose:
+                    print(f"Estimated largest eigenvalue: {lambda_max:.4f}")
+                    print(f"Recommended beta: {beta:.6f}")
+
+                return {"beta": min(beta, 0.01)}  # Cap at 0.01 for numerical stability
+
+            except Exception as e:
+                if verbose:
+                    print(f"Error in eigenvalue computation: {e}")
+                    print("Trying again with different sampling...")
+
+        # If all attempts failed, fallback to a conservative value
         if verbose:
-            print(f"Estimating using a sample of {sample_size} nodes...")
+            print(f"All {max_attempts} sampling attempts failed. Using default beta = 0.005")
 
-        # OPTIMIZED: Sample nodes more efficiently
-        nodes = list(graph.nodes())
+        return {"beta": 0.005}  # Default fallback
 
-        # For very large graphs, use uniform sampling instead of degree-weighted
-        # to avoid memory issues
-        if graph.number_of_nodes() > 1000000:
+    def _smart_sample_subgraph(self, graph, target_size, verbose=False):
+        """
+        Create a smart sample of the graph that prioritizes connectivity.
+
+        Uses a mix of high-degree seed nodes and BFS expansion to ensure
+        the sampled subgraph is connected and representative.
+
+        Parameters:
+        -----------
+        graph : networkx.Graph
+            The original full graph
+        target_size : int
+            Target number of nodes to sample
+        verbose : bool, optional
+            Whether to print verbose output
+
+        Returns:
+        --------
+        networkx.Graph
+            A connected subgraph of the original graph
+        """
+        # Check if graph is too small to sample
+        if graph.number_of_nodes() <= target_size:
             if verbose:
-                print("Using uniform sampling due to large graph size")
-            sample_nodes = np.random.choice(nodes, size=min(sample_size, len(nodes)), replace=False)
-        else:
-            # Efficient degree-based sampling
-            degrees = dict(graph.degree())
-            total_degree = sum(degrees.values())  # Calculate sum only once
+                print("Graph is smaller than target size, using entire graph")
+            return graph
 
-            if total_degree > 0:
-                # Sample with replacement and then deduplicate to handle potential duplicates
-                # This is more memory efficient than creating a probability list for all nodes
-                sampled = []
-                while len(sampled) < min(sample_size, len(nodes)):
-                    # Sample one node at a time with probability proportional to degree
-                    idx = np.random.randint(0, len(nodes))
-                    node = nodes[idx]
-                    if np.random.random() < degrees[node] / (2 * total_degree / len(nodes)):
-                        if node not in sampled:
-                            sampled.append(node)
-                sample_nodes = sampled
-            else:
-                # Fallback to uniform sampling if all degrees are zero
-                sample_nodes = np.random.choice(nodes, size=min(sample_size, len(nodes)), replace=False)
+        # Step 1: Find high-degree nodes as seed points
+        if verbose:
+            print("Finding high-degree seed nodes...")
+
+        # Get degrees for a sample of nodes (for efficiency)
+        sample_for_degrees = random.sample(list(graph.nodes()), min(10000, graph.number_of_nodes()))
+        degrees = {node: graph.degree(node) for node in sample_for_degrees}
+
+        # Sort by degree and take top nodes as seeds
+        num_seeds = min(5, len(degrees))
+        seed_nodes = [node for node, _ in sorted(degrees.items(), key=lambda x: x[1], reverse=True)[:num_seeds]]
 
         if verbose:
-            print(f"Sampled {len(sample_nodes)} nodes")
+            print(f"Selected {len(seed_nodes)} seed nodes with average degree " +
+                  f"{np.mean([graph.degree(n) for n in seed_nodes]):.1f}")
 
-        # Create a subgraph with the sampled nodes
-        graph_sample = graph.subgraph(sample_nodes)
+        # Step 2: Expand from seeds using BFS to ensure connectivity
+        sampled_nodes = set(seed_nodes)
+        frontier = deque(seed_nodes)  # Use as queue for BFS
+        visited = set(seed_nodes)
 
-        try:
-            # Compute eigenvalue for the sample
-            A = scipy.sparse.csr_matrix(nx.adjacency_matrix(graph_sample).astype(float))
-            lambda_max = scipy.sparse.linalg.eigs(A, k=1, return_eigenvectors=False)[0].real
-            beta = 0.9 / lambda_max
+        # BFS expansion
+        while frontier and len(sampled_nodes) < target_size * 0.7:  # Fill 70% with BFS
+            current = frontier.popleft()
 
-            if verbose:
-                print(f"Estimated largest eigenvalue: {lambda_max:.4f}")
-                print(f"Recommended beta: {beta:.6f}")
+            # Add neighbors to frontier if not visited
+            for neighbor in graph.neighbors(current):
+                if neighbor not in visited:
+                    visited.add(neighbor)
+                    sampled_nodes.add(neighbor)
+                    frontier.append(neighbor)
 
-            return {"beta": min(beta, 0.01)}  # Cap at 0.01 for numerical stability
-        except Exception as e:
-            if verbose:
-                print(f"Error in eigenvalue estimation: {e}")
-                print("Using default beta = 0.005")
+                    if len(sampled_nodes) >= target_size * 0.7:
+                        break
 
-            return {"beta": 0.005}  # Default fallback
+        # Step 3: If we still need more nodes, add using degree-weighted sampling
+        if len(sampled_nodes) < target_size and graph.number_of_nodes() > len(sampled_nodes):
+            remaining_nodes = list(set(graph.nodes()) - sampled_nodes)
+
+            # Calculate degrees for remaining nodes that are connected to our sample
+            # This ensures we maintain connectivity
+            border_nodes = []
+            border_weights = []
+
+            for node in remaining_nodes:
+                # Check if node is connected to our current sample
+                neighbors = set(graph.neighbors(node))
+                connection_count = len(neighbors.intersection(sampled_nodes))
+
+                if connection_count > 0:
+                    border_nodes.append(node)
+                    # Weight by both degree and connections to sample
+                    border_weights.append(connection_count * graph.degree(node))
+
+            if border_nodes:
+                # Normalize weights
+                total_weight = sum(border_weights)
+                if total_weight > 0:
+                    probs = [w/total_weight for w in border_weights]
+
+                    # Sample additional nodes
+                    num_additional = min(target_size - len(sampled_nodes), len(border_nodes))
+                    additional_nodes = np.random.choice(
+                        border_nodes,
+                        size=num_additional,
+                        replace=False,
+                        p=probs
+                    )
+
+                    sampled_nodes.update(additional_nodes)
+
+        # Create the subgraph from sampled nodes
+        subgraph = graph.subgraph(sampled_nodes)
+
+        # Get largest connected component if not connected
+        if not nx.is_connected(subgraph) and subgraph.number_of_nodes() > 0:
+            largest_cc = max(nx.connected_components(subgraph), key=len)
+            subgraph = subgraph.subgraph(largest_cc)
+
+        if verbose:
+            print(f"Final sampled subgraph has {subgraph.number_of_nodes()} nodes and " +
+                  f"{subgraph.number_of_edges()} edges")
+
+        return subgraph
