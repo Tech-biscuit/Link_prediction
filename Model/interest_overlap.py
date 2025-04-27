@@ -107,14 +107,15 @@ def _compute_decay_weights(
     if verbose:
         print(f"Computing decay weights with half-life: {params.decay_half_life_days} days")
 
-    # Convert timestamps to datetime if they're strings
+        # Convert timestamps to datetime if they're strings
     if clicks_df['timestamp'].dtype == 'object':
-        clicks_df['timestamp'] = pd.to_datetime(clicks_df['timestamp'], errors='coerce')
+        clicks_df['timestamp'] = pd.to_datetime(clicks_df['timestamp'], format='ISO8601', errors='coerce')
 
-    # Add this line to strip timezone info
-    clicks_df['timestamp'] = clicks_df['timestamp'].dt.tz_localize(None)
+        # Make timestamps timezone-naive to match params.now
+    if hasattr(clicks_df['timestamp'].dt, 'tz_localize'):
+        clicks_df['timestamp'] = clicks_df['timestamp'].dt.tz_localize(None)
 
-    # Calculate age in days
+        # Calculate age in days
     age_days = (params.now - clicks_df['timestamp']).dt.total_seconds() / (24 * 3600)
 
     # Apply exponential decay: w = exp(-ln(2)/half_life * age)
@@ -210,26 +211,25 @@ def _extract_event_vector(
 
 
 def build_user_profiles(
-    train_df: pd.DataFrame,
-    events_df: pd.DataFrame,
-    params: InterestParams,
-    verbose: bool = False
+        train_df: pd.DataFrame,
+        events_df: pd.DataFrame,
+        params: InterestParams,
+        verbose: bool = False
 ) -> Dict[int, np.ndarray]:
-    print(f"Available columns in train_df: {train_df.columns.tolist()}")
     """
     Build per-user interest vectors based on their click history.
-    
+
     Parameters:
     -----------
     train_df : pd.DataFrame
         DataFrame with columns: user, event, interested, timestamp
     events_df : pd.DataFrame
-        DataFrame with event data including stem counts (count_*)
+        DataFrame with event data including stem counts
     params : InterestParams
         Configuration parameters
     verbose : bool, optional
         Whether to print verbose output (default: False)
-        
+
     Returns:
     --------
     Dict[int, np.ndarray]
@@ -238,6 +238,7 @@ def build_user_profiles(
     start_time = time.time()
 
     if verbose:
+        print(f"Available columns in train_df: {train_df.columns.tolist()}")
         print(f"Building user profiles from {len(train_df)} training records")
 
     # 1. Extract stem count columns
@@ -252,11 +253,28 @@ def build_user_profiles(
     if len(clicks_df) == 0:
         return {}  # No positive clicks
 
-    # 3. Compute time decay weights
-    weights = _compute_decay_weights(clicks_df, params, verbose)
+    # 3. Use data-based reference time instead of current time
+    latest_timestamp = pd.to_datetime(clicks_df['timestamp'], format='ISO8601').max()
+    # Strip timezone info to make it timezone-naive like other timestamps
+    latest_timestamp = latest_timestamp.tz_localize(None)
+    reference_time = latest_timestamp + pd.Timedelta(days=1)
+
+    if verbose:
+        print(f"Using data-derived reference time: {reference_time}")
+
+    # Create a new params object with the updated reference time
+    updated_params = InterestParams(
+        decay_half_life_days=params.decay_half_life_days,
+        weighting=params.weighting,
+        similarity=params.similarity,
+        now=reference_time
+    )
+
+    # 4. Compute time decay weights with data-based reference time
+    weights = _compute_decay_weights(clicks_df, updated_params, verbose)
     clicks_df['weight'] = weights
 
-    # 4. Join with events to get stem counts
+    # 5. Join with events to get stem counts
     # First convert event to same type in both dataframes
     clicks_df['event'] = clicks_df['event'].astype(str)
     events_df['event_id'] = events_df['event_id'].astype(str)
@@ -264,8 +282,8 @@ def build_user_profiles(
     clicks_with_stems = pd.merge(
         clicks_df,
         events_df[['event_id'] + stem_cols],
-        left_on='event',  # Column in clicks_df (from train.csv)
-        right_on='event_id',  # Column in events_df (from events.csv)
+        left_on='event',
+        right_on='event_id',
         how='inner'
     )
 
@@ -275,12 +293,12 @@ def build_user_profiles(
     if len(clicks_with_stems) == 0:
         return {}  # No matches after join
 
-    # 5. Compute IDF if using TF-IDF weighting
+    # 6. Compute IDF if using TF-IDF weighting
     idf = None
     if params.weighting == 'tfidf':
         idf = _compute_idf(events_df, stem_cols, verbose)
 
-    # 6. Group by user and accumulate weighted vectors
+    # 7. Group by user and accumulate weighted vectors
     user_profiles = {}
 
     # Get unique users
@@ -306,9 +324,9 @@ def build_user_profiles(
             profile_vec += click['weight'] * event_vec
 
         # Skip if vector is all zeros
-        if np.sum(profile_vec**2) > 0:
+        if np.sum(profile_vec ** 2) > 0:
             # L2 normalize
-            profile_vec = profile_vec / np.sqrt(np.sum(profile_vec**2))
+            profile_vec = profile_vec / np.sqrt(np.sum(profile_vec ** 2))
             user_profiles[user] = profile_vec
 
     elapsed_time = time.time() - start_time
@@ -444,16 +462,16 @@ def analyze_interest_scores(
 
     # Create a DataFrame with the scores
     score_df = pd.DataFrame({
-        'event': list(interest_scores.keys()),
+        'event_id': list(interest_scores.keys()),
         'interest_score': list(interest_scores.values())
     })
 
     # Merge with events
-    candidate_events_df['event'] = candidate_events_df['event'].astype(str)
+    candidate_events_df['event_id'] = candidate_events_df['event_id'].astype(str)
     events_with_scores = pd.merge(
         candidate_events_df,
         score_df,
-        on='event',
+        on='event_id',
         how='inner'
     )
 
@@ -464,30 +482,35 @@ def analyze_interest_scores(
     top_events = events_with_scores.head(top_n)
     print(f"\nTop {len(top_events)} events by interest score:")
 
-    for i, (_, event) in enumerate(top_events.iterrows(), 1):
-        event = event['event']
-        score = event['interest_score']
+    for i, (_, event_row) in enumerate(top_events.iterrows(), 1):
+        event_id = event_row['event_id']
+        score = event_row['interest_score']
 
         # Extract basic event info
-        event_time = event['start_time']
-        city = event['city'] if pd.notna(event['city']) else "Unknown"
-        country = event['country'] if pd.notna(event['country']) else "Unknown"
+        event_time = event_row['start_time']
+        city = event_row['city'] if pd.notna(event_row['city']) else "Unknown"
+        country = event_row['country'] if pd.notna(event_row['country']) else "Unknown"
 
         # Print event details
-        print(f"{i}. Event {event} ({city}, {country}, {event_time})")
+        print(f"{i}. Event {event_id} ({city}, {country}, {event_time})")
         print(f"   Interest Score: {score:.6f}")
 
         # Show some content features if available
         stem_cols = _get_stem_columns(candidate_events_df)
         top_stems = []
         for col in stem_cols:
-            if event[col] > 0:
-                top_stems.append((col, event[col]))
+            if event_row[col] > 0:
+                top_stems.append((col, event_row[col]))
                 if len(top_stems) >= 3:
                     break
 
         if top_stems:
-            print(f"   Top stems: {', '.join([f'{col.replace('count_', '')}:{int(count)}' for col, count in top_stems])}")
+            # Cleaner approach that avoids nested f-strings
+            stem_strings = []
+            for col, count in top_stems:
+                clean_col = col.replace("count_", "")
+                stem_strings.append(f"{clean_col}:{int(count)}")
+            print(f"   Top stems: {', '.join(stem_strings)}")
 
     return events_with_scores
 
