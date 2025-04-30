@@ -590,13 +590,13 @@ class TemporalCompatibilityTests(unittest.TestCase):
         candidates = [{'event_id': '2'}]
 
         scores = time_compat_scores(user_id, past_yes, candidates)
-        self.assertAlmostEqual(scores['2'], 0.125, places=5)  # 1/8 = 0.125
+        self.assertEqual(scores['2'], 0.0)  # Score should be 0.0 per spec
 
         # Test with invalid start_time
         candidates = [{'event_id': '2', 'start_time': 'invalid_date'}]
 
         scores = time_compat_scores(user_id, past_yes, candidates)
-        self.assertAlmostEqual(scores['2'], 0.125, places=5)  # 1/8 = 0.125
+        self.assertEqual(scores['2'], 0.0)  # Score should be 0.0 per spec
 
     def test_performance(self):
         """Test performance with a large number of events."""

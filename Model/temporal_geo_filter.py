@@ -207,8 +207,8 @@ def select_random_user(users_file):
 
 if __name__ == "__main__":
     # File paths - adjust as needed for your environment
-    users_file = "/Users/Tim/PycharmProjects/automatic-octo-broccoli/Dataset/event-recommendation-engine-challenge/untitled folder/users.csv"
-    events_file = "/Users/Tim/PycharmProjects/automatic-octo-broccoli/Dataset/event-recommendation-engine-challenge/untitled folder/events.csv"
+    users_file = "/Dataset/event-recommendation-engine-challenge/users.csv"
+    events_file = "/Dataset/event-recommendation-engine-challenge/events.csv"
 
     # Select a random user
     random_user_id = select_random_user(users_file)

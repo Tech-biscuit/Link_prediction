@@ -314,11 +314,11 @@ def main():
     Main function to build and analyze the user-user graph.
     """
     # File paths - adjust as needed for your environment
-    users_file = '/Users/Tim/PycharmProjects/automatic-octo-broccoli/Dataset/event-recommendation-engine-challenge/untitled folder/users.csv'
-    user_friends_file = '/Users/Tim/PycharmProjects/automatic-octo-broccoli/Dataset/event-recommendation-engine-challenge/untitled folder/user_friends.csv'
+    users_file = '/Dataset/event-recommendation-engine-challenge/users.csv'
+    user_friends_file = '/Dataset/event-recommendation-engine-challenge/user_friends.csv'
 
     # Set the output file path to match exactly what social_event_ranker.py expects
-    output_file = '/Users/Tim/PycharmProjects/automatic-octo-broccoli/Dataset/event-recommendation-engine-challenge/untitled folder/user_graph.gpickle'
+    output_file = '/Dataset/event-recommendation-engine-challenge/user_graph.gpickle'
 
     # Build the graph
     print("Building user-user graph...")
