@@ -79,15 +79,29 @@ class LogisticBaseline:
         params = InterestParams(decay_half_life_days=30.0, weighting="tfidf")
         self.user_interest_profiles = build_user_profiles(train_df, self.events_df, params)
 
-        # Extract event attendees
+        # Instead of processing ALL events, only process those that appear in train/test
+        train_test_events = set(train_df['event'].astype(str))
+        test_df = pd.read_csv(self.test_file)
+        train_test_events.update(test_df['event'].astype(str))
+
+        # Filter events to only those in train/test
+        relevant_events = self.events_df[
+            self.events_df['event_id'].astype(str).isin(train_test_events)
+        ]
+
+        if self.verbose:
+            print(f"Processing {len(relevant_events)} relevant events " +
+                  f"out of {len(self.events_df)} total events")
+
+        # Extract event attendees only for relevant events
         self.event_attendees = extract_attendee_lists(
             self.event_attendees_file,
-            self.events_df  # Use all events for pre-computation
+            relevant_events  # Only process relevant events
         )
 
-        # Build event demographic profiles
+        # Build event demographic profiles only for relevant events
         self.event_demographics = build_event_profiles(
-            self.events_df,
+            relevant_events,
             self.event_attendees,
             self.user_demographics,
             self.languages
@@ -103,9 +117,14 @@ class LogisticBaseline:
         """Extract events that users marked as 'yes' for temporal component."""
         yes_events = train_df[train_df['interested'] == 1].copy()
 
+        # Convert types to string to ensure they match (this fixes the error)
+        yes_events['event'] = yes_events['event'].astype(str)
+        event_data = self.events_df[['event_id', 'start_time', 'city', 'country']].copy()
+        event_data['event_id'] = event_data['event_id'].astype(str)
+
         # Merge with events to get full event data
         yes_events = yes_events.merge(
-            self.events_df[['event_id', 'start_time', 'city', 'country']],
+            event_data,
             left_on='event',
             right_on='event_id',
             how='left'
@@ -257,17 +276,63 @@ class LogisticBaseline:
 
             return event_data
 
-    def prepare_training_data(self, negative_ratio=1.0):
-        """Prepare training data with negative sampling."""
+    # Add this filtering step to logistic_baseline.py
+
+    def prepare_training_data(self, negative_ratio=1.0, max_users=None):
+        """Prepare training data with negative sampling and temporal/geo filtering."""
         train_df = pd.read_csv(self.train_file)
 
-        # Get positive examples
-        positive_samples = train_df[train_df['interested'] == 1]
+        # For testing/debugging, limit to a subset of users
+        if max_users is not None:
+            unique_users = train_df['user'].unique()
+            if len(unique_users) > max_users:
+                selected_users = np.random.choice(unique_users, max_users, replace=False)
+                train_df = train_df[train_df['user'].isin(selected_users)]
 
-        # Get negative examples (not interested or no click)
-        potential_negatives = train_df[train_df['interested'] == 0]
+        # First, filter events for each user to create a realistic candidate set
+        filtered_training_pairs = []
 
-        # Sample negatives
+        if self.verbose:
+            print(f"Filtering events for {train_df['user'].nunique()} unique users...")
+
+        for user_id in train_df['user'].unique():
+            if self.verbose and len(filtered_training_pairs) % 1000 == 0:
+                print(f"Processed {len(filtered_training_pairs)} user-event pairs...")
+
+            # Apply temporal and geographic filtering for this user
+            filtered_events = filter_events_for_user(
+                user_id,
+                self.users_file,
+                self.events_file,
+                geo_filter=True,
+                city_match_only=False
+            )
+
+            if not filtered_events.empty:
+                # Get the actual user-event interactions for this user
+                user_interactions = train_df[train_df['user'] == user_id]
+
+                # Only keep interactions where the event is in the filtered set
+                filtered_event_ids = set(filtered_events['event_id'].astype(str))
+                valid_interactions = user_interactions[
+                    user_interactions['event'].astype(str).isin(filtered_event_ids)
+                ]
+
+                filtered_training_pairs.append(valid_interactions)
+
+        if filtered_training_pairs:
+            training_samples = pd.concat(filtered_training_pairs)
+        else:
+            training_samples = pd.DataFrame()
+
+        if self.verbose:
+            print(f"Filtered down to {len(training_samples)} user-event pairs")
+
+        # Now apply negative sampling
+        positive_samples = training_samples[training_samples['interested'] == 1]
+        potential_negatives = training_samples[training_samples['interested'] == 0]
+
+        # Rest of the negative sampling logic...
         n_positives = len(positive_samples)
         n_negatives = int(n_positives * negative_ratio)
 
@@ -277,18 +342,23 @@ class LogisticBaseline:
             negative_samples = potential_negatives
 
         # Combine and shuffle
-        training_samples = pd.concat([positive_samples, negative_samples])
-        training_samples = training_samples.sample(frac=1, random_state=42)
+        final_training_samples = pd.concat([positive_samples, negative_samples])
+        final_training_samples = final_training_samples.sample(frac=1, random_state=42)
 
-        return training_samples
+        return final_training_samples
 
-    def train(self, validation_split=0.2):
+    def train(self, validation_split=0.2, max_users=None):
         """Train the logistic regression model."""
         if self.verbose:
             print("Preparing training data...")
 
         # Prepare training data
-        training_samples = self.prepare_training_data()
+        training_samples = self.prepare_training_data(max_users=max_users)
+
+        # Add a check for empty training set
+        if len(training_samples) == 0:
+            print("No training samples found after filtering!")
+            return 0.0, 0.0
 
         # Generate features
         X = self.generate_features(training_samples)
@@ -336,21 +406,42 @@ class LogisticBaseline:
         return val_auc, val_pr
 
     def predict(self, test_data=None):
-        """Generate predictions for test data."""
+        """Generate predictions for test data with filtering."""
         if test_data is None:
             test_data = pd.read_csv(self.test_file)
 
-        # Generate features
-        X_test = self.generate_features(test_data)
-        X_test_scaled = self.scaler.transform(X_test)
+        # Filter test data just like training data
+        filtered_test_pairs = []
+        for user_id in test_data['user'].unique():
+            # Apply temporal and geographic filtering
+            filtered_events = filter_events_for_user(
+                user_id,
+                self.users_file,
+                self.events_file,
+                geo_filter=True,
+                city_match_only=False
+            )
 
-        # Predict probabilities
+            if not filtered_events.empty:
+                # Filter to only valid event pairs
+                user_test_pairs = test_data[test_data['user'] == user_id]
+                filtered_event_ids = set(filtered_events['event_id'].astype(str))
+                valid_pairs = user_test_pairs[
+                    user_test_pairs['event'].astype(str).isin(filtered_event_ids)
+                ]
+                filtered_test_pairs.append(valid_pairs)
+
+        filtered_test_data = pd.concat(filtered_test_pairs) if filtered_test_pairs else pd.DataFrame()
+
+        # Generate features and predict
+        X_test = self.generate_features(filtered_test_data)
+        X_test_scaled = self.scaler.transform(X_test)
         y_pred_proba = self.model.predict_proba(X_test_scaled)[:, 1]
 
         # Create output DataFrame
         output = pd.DataFrame({
-            'user': test_data['user'],
-            'event': test_data['event'],
+            'user': filtered_test_data['user'],
+            'event': filtered_test_data['event'],
             'predicted_probability': y_pred_proba
         })
 
@@ -380,8 +471,8 @@ def main():
     # Load and pre-compute data
     baseline.load_and_precompute()
 
-    # Train the model
-    val_auc, val_pr = baseline.train()
+    # Train the model (limit to 100 users for faster testing)
+    val_auc, val_pr = baseline.train(max_users=100)
 
     # Save the model
     baseline.save_model("logistic_baseline_model.pkl")
