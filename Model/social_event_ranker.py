@@ -13,7 +13,7 @@ import pickle
 from datetime import datetime
 
 # Import our module implementations
-from temporal_geo_filter import filter_events_for_user, normalize_location
+from temporal_geo_filter import normalize_location  # We'll reimplement filtering logic
 from link_prediction import get_link_predictor
 
 
@@ -425,12 +425,38 @@ def recommend_events(user_id, users_file, events_file, graph_file, event_attende
     """
     total_start_time = time.time()
 
+    # Load users and events data (only once)
+    print("Loading users and events data...")
+    
+    try:
+        # Load users with meaningful columns
+        users_df = pd.read_csv(users_file, usecols=['user_id', 'joinedAt', 'location'])
+        # Convert joinedAt to datetime
+        users_df['joinedAt'] = pd.to_datetime(users_df['joinedAt'], errors='coerce')
+        # Normalize user locations
+        users_df['normalized_location'] = users_df['location'].apply(
+            lambda loc: normalize_location(loc) if pd.notna(loc) else '')
+        # Set user_id as index for faster lookups
+        users_df.set_index('user_id', inplace=True)
+        
+        # Load events
+        events_df = pd.read_csv(events_file)
+        # Convert start_time to datetime
+        events_df['start_time'] = pd.to_datetime(events_df['start_time'], errors='coerce')
+        # Drop rows with invalid dates
+        events_df = events_df.dropna(subset=['start_time'])
+        
+        print(f"Loaded {len(users_df)} users and {len(events_df)} events")
+    except Exception as e:
+        print(f"Error loading data: {e}")
+        return pd.DataFrame(), {}, {}
+
     # Step 1: Filter events temporally and geographically
     print(f"Step 1: Filtering events for user {user_id}")
-    filtered_events = filter_events_for_user(
+    filtered_events = filter_events_for_user_in_memory(
         user_id,
-        users_file,
-        events_file,
+        users_df,
+        events_df,
         geo_filter=geo_filter,
         city_match_only=city_match_only
     )
@@ -505,6 +531,131 @@ def recommend_events(user_id, users_file, events_file, graph_file, event_attende
     print(f"\nRecommendation process completed in {total_time:.2f} seconds")
 
     return recommendations, social_scores, details
+
+
+def filter_events_for_user_in_memory(user_id, users_df, events_df, geo_filter=True, city_match_only=False, verbose=True):
+    """
+    Filter events for a specific user based on temporal and geographic constraints using in-memory dataframes.
+    A more efficient implementation that avoids repeated file reads.
+
+    Parameters:
+    -----------
+    user_id : int
+        The ID of the user
+    users_df : pandas.DataFrame
+        Pre-loaded users dataframe
+    events_df : pandas.DataFrame
+        Pre-loaded events dataframe
+    geo_filter : bool, optional
+        Whether to apply geographic filtering (default: True)
+    city_match_only : bool, optional
+        If True, only include events with exact city match (default: False)
+    verbose : bool, optional
+        Whether to print progress information (default: True)
+
+    Returns:
+    --------
+    pandas.DataFrame
+        A DataFrame containing filtered events relevant to the user
+    """
+    start_time = time.time()
+
+    # Check if user exists in the dataframe
+    if user_id not in users_df.index:
+        if verbose:
+            print(f"User {user_id} not found in the users dataframe.")
+        return pd.DataFrame()
+
+    # Extract user data
+    user_data = users_df.loc[user_id]
+    
+    # Get user join date
+    user_join_date = user_data.get('joinedAt')
+    if pd.isna(user_join_date):
+        if verbose:
+            print(f"User {user_id} has no valid join date.")
+        user_join_date = pd.Timestamp.min  # Use minimum date to include all events
+    
+    # Get user location information if not already normalized
+    if 'normalized_location' in user_data:
+        user_location = user_data['normalized_location']
+    else:
+        user_location = normalize_location(user_data.get('location', '')) if pd.notna(user_data.get('location')) else ''
+    
+    has_location = user_location is not None and user_location.strip() != ""
+    
+    if has_location:
+        user_tokens = user_location.split()
+        # First token is typically the city
+        user_city = user_tokens[0] if user_tokens else ""
+    else:
+        user_tokens = []
+        user_city = ""
+    
+    if verbose:
+        print(f"User {user_id} joined at: {user_join_date}")
+        print(f"User location: {user_location if has_location else 'None'}")
+        if has_location:
+            print(f"User location tokens: {user_tokens}")
+    
+    # Make sure events dataframe has datetime for start_time
+    if not pd.api.types.is_datetime64_dtype(events_df['start_time']):
+        events_df['start_time'] = pd.to_datetime(events_df['start_time'], errors='coerce')
+        events_df = events_df.dropna(subset=['start_time'])  # Remove rows with invalid dates
+    
+    # 1. Temporal filtering
+    filtered_events = events_df[events_df['start_time'] > user_join_date].copy()
+    post_join_events = len(filtered_events)
+    
+    # 2. Geographic filtering
+    if geo_filter and has_location and not filtered_events.empty:
+        # Check if location data is already normalized
+        if 'normalized_location' not in filtered_events.columns:
+            # Combine city, state, country for filtering
+            filtered_events['location'] = (
+                filtered_events['city'].fillna('') + ' ' +
+                filtered_events['state'].fillna('') + ' ' +
+                filtered_events['country'].fillna('')
+            )
+            # Normalize locations
+            filtered_events['normalized_location'] = filtered_events['location'].apply(normalize_location)
+        
+        # City matching (first token match)
+        if city_match_only:
+            # Extract first word from normalized locations if not already done
+            if 'event_city' not in filtered_events.columns:
+                filtered_events['event_city'] = filtered_events['normalized_location'].str.split().str[0]
+            # Filter events in the same city
+            geo_filtered = filtered_events[filtered_events['event_city'] == user_city]
+        else:
+            # Check for any token match using vectorized string operations
+            match_mask = False
+            for token in user_tokens:
+                # Use string contains which is much faster than splitting and comparing
+                match_mask = match_mask | filtered_events['normalized_location'].str.contains(
+                    r'\b' + re.escape(token) + r'\b', regex=True, na=False)
+            
+            geo_filtered = filtered_events[match_mask]
+        
+        filtered_events = geo_filtered
+    
+    # Print final statistics
+    total_time = time.time() - start_time
+    if verbose:
+        if geo_filter and has_location:
+            print(f"\nFiltering results:")
+            print(f"  Total events processed: {len(events_df)}")
+            print(f"  Events after join date: {post_join_events} ({post_join_events / len(events_df):.1%})")
+            print(f"  Geographically relevant events: {len(filtered_events)} ({len(filtered_events) / post_join_events:.1%} of post-join events)")
+            print(f"  Total filtering: {len(filtered_events) / len(events_df):.1%} of original events kept")
+        else:
+            print(f"\nFiltering results:")
+            print(f"  Total events processed: {len(events_df)}")
+            print(f"  Events after join date: {len(filtered_events)} ({len(filtered_events) / len(events_df):.1%})")
+        
+        print(f"Total processing time: {total_time:.2f} seconds")
+    
+    return filtered_events
 
 
 def select_random_user(users_file, graph_file=None, min_degree=1):

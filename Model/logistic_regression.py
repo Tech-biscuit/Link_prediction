@@ -10,6 +10,7 @@ import time
 import pickle
 import os
 import sys
+import re
 
 # Add Model directory to path for imports
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -18,7 +19,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from demographics_module import load_user_demographics, build_event_profiles, score_user_event, \
     compute_demographics_scores
 from interest_overlap import build_user_profiles, compute_interest_scores, InterestParams
-from temporal_geo_filter import filter_events_for_user
+from temporal_geo_filter import normalize_location # Import only the normalize_location function
 from temporal_overlap import time_compat_scores
 from social_event_ranker import extract_attendee_lists, compute_social_scores_for_events
 from link_prediction import get_link_predictor
@@ -52,6 +53,12 @@ class LogisticBaseline:
         self.event_demographics = None
         self.user_yes_history = None
         self.events_df = None
+        
+        # New attributes for optimized filtering
+        self.users_df = None
+        self.all_events_df = None
+        self.geo_filter_enabled = True
+        self.city_match_only = False
 
         # Model
         self.model = None
@@ -72,10 +79,56 @@ class LogisticBaseline:
             print(f"Warning: Could not load user graph: {e}")
             self.user_graph = None
 
-        # Load events dataframe
-        self.events_df = pd.read_csv(self.events_file)
-        if self.verbose:
-            print(f"Loaded events dataframe with {len(self.events_df)} events")
+        # Load and preprocess users dataframe
+        try:
+            self.users_df = pd.read_csv(self.users_file)
+            # Convert joinedAt to datetime
+            self.users_df['joinedAt'] = pd.to_datetime(self.users_df['joinedAt'], errors='coerce')
+            # Normalize user locations
+            self.users_df['normalized_location'] = self.users_df['location'].apply(
+                lambda loc: normalize_location(loc) if pd.notna(loc) else '')
+            # Extract city (first token) from normalized location
+            self.users_df['city'] = self.users_df['normalized_location'].str.split().str[0]
+            # Set user_id as index for faster lookups
+            self.users_df.set_index('user_id', inplace=True)
+            
+            if self.verbose:
+                print(f"Loaded and preprocessed users dataframe with {len(self.users_df)} users")
+        except Exception as e:
+            print(f"Error loading users file: {e}")
+            self.users_df = pd.DataFrame()
+        
+        # Load and preprocess events dataframe for filtering
+        try:
+            # Load all events at once - will be used for filtering
+            self.all_events_df = pd.read_csv(self.events_file)
+            # Convert start_time to datetime
+            self.all_events_df['start_time'] = pd.to_datetime(self.all_events_df['start_time'], 
+                                                            errors='coerce')
+            # Drop rows with invalid dates
+            self.all_events_df = self.all_events_df.dropna(subset=['start_time'])
+            
+            # Create normalized location field by combining city, state, country
+            self.all_events_df['location'] = (
+                self.all_events_df['city'].fillna('') + ' ' +
+                self.all_events_df['state'].fillna('') + ' ' +
+                self.all_events_df['country'].fillna('')
+            )
+            # Normalize event locations
+            self.all_events_df['normalized_location'] = self.all_events_df['location'].apply(normalize_location)
+            # Extract city (first token) from normalized location for faster city matching
+            self.all_events_df['city_norm'] = self.all_events_df['normalized_location'].str.split().str[0]
+            
+            if self.verbose:
+                print(f"Loaded and preprocessed events dataframe with {len(self.all_events_df)} events")
+        except Exception as e:
+            print(f"Error loading events file: {e}")
+            self.all_events_df = pd.DataFrame()
+        
+        # Load events dataframe for component use (this is the original code)
+        self.events_df = self.all_events_df.copy() if not self.all_events_df.empty else pd.DataFrame()
+        if self.verbose and not self.events_df.empty:
+            print(f"Using events dataframe with {len(self.events_df)} events for component calculations")
 
         # Load train dataframe
         train_df = pd.read_csv(self.train_file)
@@ -144,6 +197,101 @@ class LogisticBaseline:
 
         if self.verbose:
             print("Pre-computation completed successfully")
+    
+    def _get_relevant_event_ids_for_user(self, user_id: int) -> set:
+        """
+        Get relevant event IDs for a user using in-memory filtering.
+        This replaces the external filter_events_for_user function.
+        
+        Parameters:
+        -----------
+        user_id : int
+            The ID of the user
+            
+        Returns:
+        --------
+        set
+            A set of event IDs (as strings) that are relevant to the user
+        """
+        # Verify that required dataframes are loaded
+        if self.users_df is None or self.all_events_df is None:
+            if self.verbose:
+                print(f"Warning: Users or events dataframe not loaded. Call load_and_precompute first.")
+            return set()
+        
+        start_time = time.time()
+        
+        # Get user data
+        try:
+            user_data = self.users_df.loc[user_id]
+        except KeyError:
+            if self.verbose:
+                print(f"User {user_id} not found in users dataframe.")
+            return set()
+        
+        # Get user join date
+        user_join_date = user_data['joinedAt']
+        if pd.isna(user_join_date):
+            if self.verbose:
+                print(f"User {user_id} has no valid join date.")
+            user_join_date = pd.Timestamp.min  # Use minimum date to include all events
+        
+        # Get user location information
+        user_location = user_data['normalized_location']
+        has_location = user_location is not None and user_location.strip() != ""
+        
+        if has_location:
+            user_tokens = user_location.split()
+            user_city = user_data['city'] if 'city' in user_data and pd.notna(user_data['city']) else ""
+        else:
+            user_tokens = []
+            user_city = ""
+        
+        if self.verbose:
+            print(f"User {user_id} joined at: {user_join_date}")
+            print(f"User location: {user_location if has_location else 'None'}")
+            if has_location:
+                print(f"User location tokens: {user_tokens}")
+        
+        # Start with all events
+        events_subset = self.all_events_df
+        
+        # Apply temporal filtering
+        events_subset = events_subset[events_subset['start_time'] > user_join_date]
+        post_join_events = len(events_subset)
+        
+        # Apply geographic filtering if enabled and user has location
+        if self.geo_filter_enabled and has_location and not events_subset.empty:
+            if self.city_match_only and user_city:
+                # City matching (first token match)
+                geo_filtered = events_subset[events_subset['city_norm'] == user_city]
+            elif user_tokens:
+                # Check for any token match using vectorized string operations
+                match_mask = False
+                for token in user_tokens:
+                    # Use string contains for faster matching
+                    match_mask = match_mask | events_subset['normalized_location'].str.contains(
+                        r'\b' + re.escape(token) + r'\b', regex=True, na=False)
+                
+                geo_filtered = events_subset[match_mask]
+            else:
+                geo_filtered = events_subset
+            
+            events_subset = geo_filtered
+        
+        # Convert event IDs to strings and return as a set
+        relevant_event_ids = set(events_subset['event_id'].astype(str))
+        
+        # Print statistics if verbose
+        if self.verbose:
+            total_time = time.time() - start_time
+            print(f"\nFiltering results for user {user_id}:")
+            print(f"  Total events: {len(self.all_events_df)}")
+            print(f"  Events after join date: {post_join_events}")
+            print(f"  Final filtered events: {len(relevant_event_ids)}")
+            print(f"  Processing time: {total_time:.2f} seconds")
+        
+        return relevant_event_ids
 
     def _extract_user_yes_history(self, train_df):
         """Extract events that users marked as 'yes' for temporal component."""
@@ -338,6 +486,9 @@ class LogisticBaseline:
         # First, filter events for each user to create a realistic candidate set
         filtered_training_pairs = []
         processed_pairs = 0
+        
+        # Track performance improvement
+        total_filtering_time = 0
 
         if self.verbose:
             print(f"Filtering events for {train_df['user'].nunique()} unique users...")
@@ -352,77 +503,29 @@ class LogisticBaseline:
             if self.verbose:
                 print(f"User has {len(user_interactions)} interactions in training data")
 
-            # Apply temporal and geographic filtering for this user
-            filtered_events = filter_events_for_user(
-                user_id,
-                self.users_file,
-                self.events_file,
-                geo_filter=True,
-                city_match_only=False
-            )
+            # Use optimized in-memory filtering instead of filter_events_for_user
+            filter_start_time = time.time()
+            relevant_event_ids = self._get_relevant_event_ids_for_user(user_id)
+            filter_time = time.time() - filter_start_time
+            total_filtering_time += filter_time
 
-            if not filtered_events.empty:
+            if relevant_event_ids:
                 if self.verbose:
-                    print(f"Found {len(filtered_events)} filtered events for user")
-                    # Print schema information
-                    print("\nFiltered events dataframe columns:")
-                    print(filtered_events.dtypes)
-
-                # DEBUG: Compare event IDs
-                if self.verbose:
-                    # Print sample of filtered event IDs
-                    print("\nSample filtered event IDs:")
-                    print(filtered_events['event_id'].astype(str).head())
-
+                    print(f"Found {len(relevant_event_ids)} filtered events for user")
+                    print(f"Filtering time: {filter_time:.2f} seconds")
+                
+                    # DEBUG: Sample of event IDs
+                    if len(relevant_event_ids) > 0:
+                        print("\nSample filtered event IDs:")
+                        print(list(relevant_event_ids)[:5])
+                    
                     # Print sample of user interaction event IDs
                     print("\nSample interaction event IDs:")
                     print(user_interactions['event'].astype(str).head())
 
-                # Convert event IDs to strings for comparison
-                filtered_event_ids = set(filtered_events['event_id'].astype(str))
-                user_interaction_events = user_interactions['event'].astype(str)
-
-                # Check if ANY matches exist using various approaches
-                if self.verbose:
-                    # Standard string comparison
-                    matching_events = user_interactions[user_interactions['event'].astype(str).isin(filtered_event_ids)]
-                    print(f"\nMatching events found (string comparison): {len(matching_events)}")
-
-                    # Try direct comparison without type conversion
-                    try:
-                        original_filtered_ids = set(filtered_events['event_id'])
-                        original_interaction_ids = set(user_interactions['event'])
-                        common_ids = original_filtered_ids.intersection(original_interaction_ids)
-                        print(f"Common IDs without conversion: {len(common_ids)}")
-                    except:
-                        print("Error in direct comparison")
-
-                    # Try numeric comparison
-                    try:
-                        numeric_filtered_ids = set(filtered_events['event_id'].astype(int))
-                        numeric_interaction_ids = set(user_interactions['event'].astype(int))
-                        common_numeric = numeric_filtered_ids.intersection(numeric_interaction_ids)
-                        print(f"Common IDs with numeric conversion: {len(common_numeric)}")
-                    except:
-                        print("Error in numeric conversion - likely not numeric IDs")
-
-                    # Check format patterns
-                    if not filtered_events.empty and not user_interactions.empty:
-                        filtered_sample = filtered_events['event_id'].astype(str).iloc[0]
-                        interaction_sample = user_interactions['event'].astype(str).iloc[0]
-                        print(f"Filtered ID sample format: '{filtered_sample}'")
-                        print(f"Interaction ID sample format: '{interaction_sample}'")
-
-                    # Try removing any potential leading/trailing whitespace
-                    filtered_event_ids_stripped = {id.strip() for id in filtered_event_ids}
-                    interaction_events_stripped = user_interactions['event'].astype(str).apply(lambda x: x.strip())
-                    matches_after_strip = sum(interaction_events_stripped.isin(filtered_event_ids_stripped))
-                    print(f"Matches after stripping whitespace: {matches_after_strip}")
-
                 # Only keep interactions where the event is in the filtered set
-                # FIXING POTENTIAL ISSUE: Ensure both IDs are properly formatted strings
                 valid_interactions = user_interactions[
-                    user_interactions['event'].astype(str).isin(filtered_event_ids)
+                    user_interactions['event'].astype(str).isin(relevant_event_ids)
                 ]
 
                 if not valid_interactions.empty:
@@ -433,32 +536,31 @@ class LogisticBaseline:
                 else:
                     if self.verbose:
                         print("No valid interactions found after filtering")
-
-                        # Try alternative matching approach
-                        # Convert to integers if possible and try matching
+                        
+                        # Try alternative matching approach with stripped whitespace
                         try:
-                            filtered_events_int = filtered_events['event_id'].astype(int)
-                            user_interactions_int = user_interactions['event'].astype(int)
-                            matches = user_interactions[
-                                user_interactions['event'].astype(int).isin(filtered_events_int)]
+                            relevant_event_ids_stripped = {id.strip() for id in relevant_event_ids}
+                            interaction_events_stripped = user_interactions['event'].astype(str).apply(lambda x: x.strip())
+                            matches = user_interactions[interaction_events_stripped.isin(relevant_event_ids_stripped)]
+                            
                             if len(matches) > 0:
-                                print(f"Found {len(matches)} matches using integer conversion")
+                                print(f"Found {len(matches)} matches after stripping whitespace")
                                 filtered_training_pairs.append(matches)
                                 processed_pairs += len(matches)
-                        except:
-                            print("Integer conversion failed")
-
+                        except Exception as e:
+                            print(f"Error in whitespace stripping attempt: {e}")
             else:
                 if self.verbose:
                     print("No events found after filtering.")
 
-            if self.verbose:
+            if self.verbose and processed_pairs > 0:
                 print(f"Processed {processed_pairs} user-event pairs so far...")
 
         if filtered_training_pairs:
             training_samples = pd.concat(filtered_training_pairs)
             if self.verbose:
                 print(f"\nFiltered down to {len(training_samples)} user-event pairs")
+                print(f"Total filtering time: {total_filtering_time:.2f} seconds")
         else:
             training_samples = pd.DataFrame()
             if self.verbose:
@@ -562,27 +664,50 @@ class LogisticBaseline:
 
         # Filter test data just like training data
         filtered_test_pairs = []
-        for user_id in test_data['user'].unique():
-            # Apply temporal and geographic filtering
-            filtered_events = filter_events_for_user(
-                user_id,
-                self.users_file,
-                self.events_file,
-                geo_filter=True,
-                city_match_only=False
-            )
-
-            if not filtered_events.empty:
+        total_filtering_time = 0
+        total_users = len(test_data['user'].unique())
+        
+        if self.verbose:
+            print(f"Filtering test data for {total_users} users...")
+        
+        for i, user_id in enumerate(test_data['user'].unique()):
+            if self.verbose and i % 50 == 0:
+                print(f"Processing user {i+1}/{total_users}...")
+                
+            # Get user test pairs
+            user_test_pairs = test_data[test_data['user'] == user_id]
+            
+            # Use optimized in-memory filtering
+            filter_start_time = time.time()
+            relevant_event_ids = self._get_relevant_event_ids_for_user(user_id)
+            filter_time = time.time() - filter_start_time
+            total_filtering_time += filter_time
+            
+            if relevant_event_ids:
                 # Filter to only valid event pairs
-                user_test_pairs = test_data[test_data['user'] == user_id]
-                filtered_event_ids = set(filtered_events['event_id'].astype(str))
                 valid_pairs = user_test_pairs[
-                    user_test_pairs['event'].astype(str).isin(filtered_event_ids)
+                    user_test_pairs['event'].astype(str).isin(relevant_event_ids)
                 ]
-                filtered_test_pairs.append(valid_pairs)
+                
+                if not valid_pairs.empty:
+                    filtered_test_pairs.append(valid_pairs)
+                    
+                    if self.verbose and i % 50 == 0:
+                        print(f"  Found {len(valid_pairs)} valid test pairs for user {user_id}")
+                        print(f"  Filtering time: {filter_time:.2f} seconds")
 
-        filtered_test_data = pd.concat(filtered_test_pairs) if filtered_test_pairs else pd.DataFrame()
-
+        # Concatenate results, handling empty list case
+        if filtered_test_pairs:
+            filtered_test_data = pd.concat(filtered_test_pairs)
+            if self.verbose:
+                print(f"Filtered test data contains {len(filtered_test_data)} user-event pairs")
+                print(f"Total filtering time: {total_filtering_time:.2f} seconds")
+        else:
+            if self.verbose:
+                print("No valid test pairs found after filtering!")
+            filtered_test_data = pd.DataFrame(columns=test_data.columns)
+            return pd.DataFrame(columns=['user', 'event', 'predicted_probability'])
+            
         # Generate features and predict
         X_test = self.generate_features(filtered_test_data)
         X_test_scaled = self.scaler.transform(X_test)
@@ -622,7 +747,7 @@ def main():
     baseline.load_and_precompute()
 
     # Train the model (limit to 1 user for faster debugging)
-    val_auc, val_pr = baseline.train(max_users=1)
+    val_auc, val_pr = baseline.train(max_users=100)
 
     # Save the model if training was successful
     if val_auc > 0:
