@@ -16,13 +16,13 @@ import re
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # Import your existing modules
-from demographics_module import load_user_demographics, build_event_profiles, score_user_event, \
+from Model.demographics_module import load_user_demographics, build_event_profiles, score_user_event, \
     compute_demographics_scores
-from interest_overlap import build_user_profiles, compute_interest_scores, InterestParams
-from temporal_geo_filter import normalize_location # Import only the normalize_location function
-from temporal_overlap import time_compat_scores
-from social_event_ranker import extract_attendee_lists, compute_social_scores_for_events
-from link_prediction import get_link_predictor
+from Model.interest_overlap import build_user_profiles, compute_interest_scores, InterestParams
+from Model.temporal_geo_filter import normalize_location # Import only the normalize_location function
+from Model.temporal_overlap import time_compat_scores
+from Model.social_event_ranker import extract_attendee_lists, compute_social_scores_for_events
+from Model.link_prediction import get_link_predictor
 
 
 class LogisticBaseline:
@@ -78,6 +78,12 @@ class LogisticBaseline:
         except Exception as e:
             print(f"Warning: Could not load user graph: {e}")
             self.user_graph = None
+            
+        # Verify data integration between training events and main events dataset
+        train_overlap_pct = self._verify_data_integration()
+        if train_overlap_pct < 70 and self.verbose:
+            print("\nWARNING: Low overlap between training events and events dataset")
+            print("This suggests potential data integration issues that may affect model performance")
 
         # Load and preprocess users dataframe
         try:
@@ -293,25 +299,146 @@ class LogisticBaseline:
         
         return relevant_event_ids
 
+    def _normalize_id(self, event_id):
+        """
+        Normalize event ID to improve matching between datasets.
+        
+        Parameters:
+        -----------
+        event_id : str or int or float
+            The event ID to normalize
+            
+        Returns:
+        --------
+        str
+            Normalized event ID string
+        """
+        if event_id is None:
+            return ""
+
+        # Convert to string and strip whitespace
+        event_id = str(event_id).strip()
+
+        # Handle potential numeric formatting differences
+        if event_id.isdigit():
+            # Remove leading zeros if present
+            event_id = str(int(event_id))
+
+        return event_id
+        
+    def _verify_data_integration(self):
+        """
+        Verify overlap between training events and main events dataset.
+        
+        Returns:
+        --------
+        float
+            Percentage of training events found in the events dataset
+        """
+        # Load events.csv if not already loaded
+        if self.events_df is None or self.events_df.empty:
+            try:
+                self.events_df = pd.read_csv(self.events_file)
+            except Exception as e:
+                print(f"Error loading events file: {e}")
+                return 0.0
+        
+        # Load training data
+        try:
+            train_df = pd.read_csv(self.train_file)
+        except Exception as e:
+            print(f"Error loading training file: {e}")
+            return 0.0
+        
+        # Normalize event IDs from both datasets
+        train_events = set(train_df['event'].astype(str).apply(self._normalize_id))
+        event_ids = set(self.events_df['event_id'].astype(str).apply(self._normalize_id))
+        
+        # Check overlap
+        overlap = train_events.intersection(event_ids)
+        overlap_pct = len(overlap) / len(train_events) * 100 if train_events else 0.0
+        
+        if self.verbose:
+            print(f"\nData integration check:")
+            print(f"  Training events: {len(train_events)}")
+            print(f"  Events dataset: {len(event_ids)}")
+            print(f"  Overlap: {len(overlap)} events ({overlap_pct:.1f}%)")
+            
+            # Sample missing events
+            missing = list(train_events - overlap)[:5]
+            if missing:
+                print(f"  Sample missing events: {missing}")
+        
+        return overlap_pct
+    
+    def _debug_id_matching(self, user_interactions, relevant_event_ids):
+        """
+        Diagnose ID matching issues between interactions and filtered events.
+        
+        Parameters:
+        -----------
+        user_interactions : pandas.DataFrame
+            DataFrame with user-event interactions
+        relevant_event_ids : set
+            Set of event IDs after filtering
+        """
+        print("\nDEBUG: ID Matching")
+
+        # Sample events from interactions and relevant IDs
+        sample_interactions = user_interactions['event'].astype(str).sample(
+            min(5, len(user_interactions))).tolist()
+        sample_relevant = list(relevant_event_ids)[:5]
+
+        print(f"Sample interaction IDs: {sample_interactions}")
+        print(f"Sample filtered event IDs: {sample_relevant}")
+
+        # Check for exact matches
+        matches = [id for id in sample_interactions if id in relevant_event_ids]
+        print(f"Direct matches: {matches}")
+
+        # Check for matches after normalization
+        normalized_interactions = [self._normalize_id(id) for id in sample_interactions]
+        normalized_relevant = [self._normalize_id(id) for id in sample_relevant]
+        norm_matches = [i for i, id in enumerate(normalized_interactions)
+                      if id in set(normalized_relevant)]
+        print(f"Normalized matches: {[sample_interactions[i] for i in norm_matches if i < len(sample_interactions)]}")
+
+        # Check for numeric conversion
+        try:
+            num_interactions = [str(int(id)) for id in sample_interactions if id.isdigit()]
+            num_matches = [id for id in num_interactions if id in relevant_event_ids]
+            print(f"Numeric conversion matches: {num_matches}")
+        except:
+            print("Error in numeric conversion")
+    
     def _extract_user_yes_history(self, train_df):
         """Extract events that users marked as 'yes' for temporal component."""
         yes_events = train_df[train_df['interested'] == 1].copy()
 
-        # Convert types to string to ensure they match (this fixes the error)
-        yes_events['event'] = yes_events['event'].astype(str)
+        # Normalize event IDs in both datasets to ensure consistent matching
+        yes_events['event_normalized'] = yes_events['event'].apply(self._normalize_id)
         event_data = self.events_df[['event_id', 'start_time', 'city', 'country']].copy()
-        event_data['event_id'] = event_data['event_id'].astype(str)
+        event_data['event_id_normalized'] = event_data['event_id'].apply(self._normalize_id)
 
         if self.verbose:
             print("\nDebug: Event ID matching for user history")
             print(f"yes_events 'event' column type: {yes_events['event'].dtype}")
             print(f"event_data 'event_id' column type: {event_data['event_id'].dtype}")
+            # Debug sample IDs before and after normalization
+            sample_yes = yes_events['event'].astype(str).head(3).tolist()
+            sample_yes_norm = yes_events['event_normalized'].head(3).tolist()
+            sample_events = event_data['event_id'].astype(str).head(3).tolist()
+            sample_events_norm = event_data['event_id_normalized'].head(3).tolist()
+            print(f"Sample yes event IDs (before norm): {sample_yes}")
+            print(f"Sample yes event IDs (after norm): {sample_yes_norm}")
+            print(f"Sample event_id (before norm): {sample_events}")
+            print(f"Sample event_id (after norm): {sample_events_norm}")
 
-        # Merge with events to get full event data
+        # Merge with events to get full event data using normalized IDs
         yes_events = yes_events.merge(
             event_data,
-            left_on='event',
-            right_on='event_id',
+            left_on='event_normalized',
+            right_on='event_id_normalized',
             how='left'
         )
 
@@ -321,6 +448,9 @@ class LogisticBaseline:
             print(f"Events with null start_time after merge: {null_count} out of {len(yes_events)}")
             if null_count > 0:
                 print("This suggests some event IDs didn't match between datasets")
+                # Sample of unmatched IDs for debugging
+                unmatched = yes_events[yes_events['start_time'].isna()]['event_normalized'].head(5).tolist()
+                print(f"Sample unmatched normalized IDs: {unmatched}")
 
         # Group by user and collect their yes events
         user_yes_events = {}
@@ -523,9 +653,17 @@ class LogisticBaseline:
                     print("\nSample interaction event IDs:")
                     print(user_interactions['event'].astype(str).head())
 
-                # Only keep interactions where the event is in the filtered set
+                # Debug ID matching if requested
+                if self.verbose:
+                    self._debug_id_matching(user_interactions, relevant_event_ids)
+                
+                # Normalize event IDs for consistent matching
+                user_interactions['normalized_event'] = user_interactions['event'].apply(self._normalize_id)
+                normalized_relevant_ids = {self._normalize_id(id) for id in relevant_event_ids}
+                
+                # Only keep interactions where the normalized event ID is in the filtered set
                 valid_interactions = user_interactions[
-                    user_interactions['event'].astype(str).isin(relevant_event_ids)
+                    user_interactions['normalized_event'].isin(normalized_relevant_ids)
                 ]
 
                 if not valid_interactions.empty:
@@ -533,22 +671,10 @@ class LogisticBaseline:
                     processed_pairs += len(valid_interactions)
                     if self.verbose:
                         print(f"Added {len(valid_interactions)} valid interactions")
+                        print(f"Match rate: {len(valid_interactions)}/{len(user_interactions)} = {len(valid_interactions)/len(user_interactions):.1%}")
                 else:
                     if self.verbose:
-                        print("No valid interactions found after filtering")
-                        
-                        # Try alternative matching approach with stripped whitespace
-                        try:
-                            relevant_event_ids_stripped = {id.strip() for id in relevant_event_ids}
-                            interaction_events_stripped = user_interactions['event'].astype(str).apply(lambda x: x.strip())
-                            matches = user_interactions[interaction_events_stripped.isin(relevant_event_ids_stripped)]
-                            
-                            if len(matches) > 0:
-                                print(f"Found {len(matches)} matches after stripping whitespace")
-                                filtered_training_pairs.append(matches)
-                                processed_pairs += len(matches)
-                        except Exception as e:
-                            print(f"Error in whitespace stripping attempt: {e}")
+                        print("No valid interactions found after normalization and filtering")
             else:
                 if self.verbose:
                     print("No events found after filtering.")
@@ -657,41 +783,68 @@ class LogisticBaseline:
 
         return val_auc, val_pr
 
-    def predict(self, test_data=None):
-        """Generate predictions for test data with filtering."""
+    def predict(self, test_data=None, max_users=None):
+        """
+        Generate predictions for test data with filtering.
+
+        Parameters:
+        -----------
+        test_data : pandas.DataFrame, optional
+            Test data to use (if None, loads from self.test_file)
+        max_users : int, optional
+            Maximum number of users to process (for debugging)
+
+        Returns:
+        --------
+        pandas.DataFrame
+            DataFrame with predictions
+        """
         if test_data is None:
             test_data = pd.read_csv(self.test_file)
+
+        # Limit users for debugging if requested
+        if max_users is not None:
+            unique_users = test_data['user'].unique()
+            if len(unique_users) > max_users:
+                selected_users = np.random.choice(unique_users, max_users, replace=False)
+                test_data = test_data[test_data['user'].isin(selected_users)]
+                if self.verbose:
+                    print(f"Limited test data to {max_users} users for debugging")
 
         # Filter test data just like training data
         filtered_test_pairs = []
         total_filtering_time = 0
         total_users = len(test_data['user'].unique())
-        
+
         if self.verbose:
             print(f"Filtering test data for {total_users} users...")
-        
+
         for i, user_id in enumerate(test_data['user'].unique()):
             if self.verbose and i % 50 == 0:
-                print(f"Processing user {i+1}/{total_users}...")
-                
+                print(f"Processing user {i + 1}/{total_users}...")
+
             # Get user test pairs
             user_test_pairs = test_data[test_data['user'] == user_id]
-            
+
             # Use optimized in-memory filtering
             filter_start_time = time.time()
             relevant_event_ids = self._get_relevant_event_ids_for_user(user_id)
             filter_time = time.time() - filter_start_time
             total_filtering_time += filter_time
-            
+
             if relevant_event_ids:
-                # Filter to only valid event pairs
-                valid_pairs = user_test_pairs[
-                    user_test_pairs['event'].astype(str).isin(relevant_event_ids)
-                ]
+                # Normalize event IDs for consistent matching in test prediction
+                user_test_pairs['normalized_event'] = user_test_pairs['event'].apply(self._normalize_id)
+                normalized_relevant_ids = {self._normalize_id(id) for id in relevant_event_ids}
                 
+                # Filter to only valid event pairs using normalized IDs
+                valid_pairs = user_test_pairs[
+                    user_test_pairs['normalized_event'].isin(normalized_relevant_ids)
+                ]
+
                 if not valid_pairs.empty:
                     filtered_test_pairs.append(valid_pairs)
-                    
+
                     if self.verbose and i % 50 == 0:
                         print(f"  Found {len(valid_pairs)} valid test pairs for user {user_id}")
                         print(f"  Filtering time: {filter_time:.2f} seconds")
@@ -707,7 +860,7 @@ class LogisticBaseline:
                 print("No valid test pairs found after filtering!")
             filtered_test_data = pd.DataFrame(columns=test_data.columns)
             return pd.DataFrame(columns=['user', 'event', 'predicted_probability'])
-            
+
         # Generate features and predict
         X_test = self.generate_features(filtered_test_data)
         X_test_scaled = self.scaler.transform(X_test)
@@ -743,18 +896,21 @@ def main():
     base_path = "/Users/Tim/PycharmProjects/automatic-octo-broccoli/Dataset/event-recommendation-engine-challenge/"
     baseline = LogisticBaseline(base_path)
 
+    # Number of users for debugging (use a small number for faster runs)
+    max_users = 10
+
     # Load and pre-compute data
     baseline.load_and_precompute()
 
-    # Train the model (limit to 1 user for faster debugging)
-    val_auc, val_pr = baseline.train(max_users=10)
+    # Train the model with limited users for faster debugging
+    val_auc, val_pr = baseline.train(max_users=max_users)
 
     # Save the model if training was successful
     if val_auc > 0:
         baseline.save_model("logistic_baseline_model.pkl")
 
-        # Generate predictions for test set
-        predictions = baseline.predict()
+        # Generate predictions for test set with the same user limit
+        predictions = baseline.predict(max_users=max_users)
         predictions.to_csv("test_predictions.csv", index=False)
 
         print("\nPrediction pipeline completed successfully!")

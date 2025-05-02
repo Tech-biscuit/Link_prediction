@@ -13,8 +13,8 @@ import pickle
 from datetime import datetime
 
 # Import our module implementations
-from temporal_geo_filter import normalize_location  # We'll reimplement filtering logic
-from link_prediction import get_link_predictor
+from Model.temporal_geo_filter import normalize_location  # We'll reimplement filtering logic
+from Model.link_prediction import get_link_predictor
 
 
 def debug_user_connectivity(graph, user_id):

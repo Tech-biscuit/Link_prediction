@@ -83,6 +83,10 @@ class KatzPredictor(LinkPredictor):
 
         # Initialize depth counter
         depth = 0
+        
+        # Setup target tracking
+        target_node_set = set(target_nodes) if target_nodes is not None else None
+        reached_targets = set()
 
         if verbose:
             print(f"Starting BFS-like Katz computation from node {source_node}")
@@ -91,6 +95,8 @@ class KatzPredictor(LinkPredictor):
             print(f"Source node degree: {graph.degree(source_node)}")
             if graph.degree(source_node) > 0:
                 print(f"Source node has {len(list(graph.neighbors(source_node)))} neighbors")
+            if target_nodes is not None:
+                print(f"Computing scores for {len(target_node_set)} specific target nodes")
 
         # Iterative propagation until max depth or frontier becomes empty
         while current_frontier and depth < max_depth:
@@ -101,14 +107,25 @@ class KatzPredictor(LinkPredictor):
             # Initialize the next frontier
             next_frontier = defaultdict(float)
 
+            # Add debug counters
+            nodes_below_threshold = 0
+            contributions_below_threshold = 0
+            total_neighbors = 0
+            
             # For each node in the current frontier
             for node, node_score in current_frontier.items():
                 # Skip if the contribution is too small
                 if node_score < threshold:
+                    nodes_below_threshold += 1
+                    if verbose and depth == 1:
+                        print(f"  DEBUG: Skipping node {node} - score {node_score:.6f} below threshold {threshold}")
                     continue
 
                 # Get neighbors of the current node
-                for neighbor in graph.neighbors(node):
+                neighbors = list(graph.neighbors(node))
+                total_neighbors += len(neighbors)
+                
+                for neighbor in neighbors:
                     # Skip self-loops
                     if neighbor == source_node:
                         continue
@@ -119,8 +136,15 @@ class KatzPredictor(LinkPredictor):
                     # Compute contribution to the neighbor
                     contribution = node_score * beta * edge_weight
 
-                    # Skip insignificant contributions
-                    if contribution < threshold:
+                    # Debug output for first few neighbors at step 1
+                    if depth == 1 and verbose and neighbors.index(neighbor) < 5:
+                        print(f"  DEBUG: Node {node} -> Neighbor {neighbor}: contribution={contribution:.6f}, threshold={threshold}")
+
+                    # Skip insignificant contributions - use <= instead of < to fix threshold boundary issue
+                    if contribution <= threshold:  # IMPORTANT FIX: Changed from < to <= 
+                        contributions_below_threshold += 1
+                        if verbose and depth == 1 and neighbors.index(neighbor) < 5:
+                            print(f"  DEBUG: Skipping contribution to {neighbor} - {contribution:.6f} <= {threshold}")
                         continue
 
                     # Add contribution to next_frontier
@@ -128,19 +152,44 @@ class KatzPredictor(LinkPredictor):
 
                     # Update the cumulative score for this neighbor
                     scores[neighbor] += contribution
+                    
+                    # Track if we've reached a target node
+                    if target_node_set is not None and neighbor in target_node_set:
+                        reached_targets.add(neighbor)
+                        if verbose and neighbor not in reached_targets:
+                            print(f"  DEBUG: Reached target node {neighbor} with score {scores[neighbor]:.6f}")
 
             # Move to the next frontier
             current_frontier = next_frontier
 
-            # Print stats about this propagation step
-            if verbose and current_frontier:
-                max_val = max(current_frontier.values()) if current_frontier else 0
-                min_val = min(current_frontier.values()) if current_frontier else 0
-                print(f"  Propagation values: min={min_val:.6f}, max={max_val:.6f}")
-                print(f"  Nodes in next frontier: {len(current_frontier)}")
-            elif verbose:
-                print("  Frontier is empty. Terminating propagation.")
+            # Print detailed stats about this propagation step
+            if verbose:
+                if current_frontier:
+                    max_val = max(current_frontier.values())
+                    min_val = min(current_frontier.values())
+                    print(f"  Propagation values: min={min_val:.6f}, max={max_val:.6f}")
+                    print(f"  Nodes in next frontier: {len(current_frontier)}")
+                    print(f"  Debug stats: {nodes_below_threshold} nodes below threshold, "
+                          f"{contributions_below_threshold}/{total_neighbors} contributions below threshold")
+                else:
+                    print(f"  Frontier is empty. Terminating propagation.")
+                    print(f"  Reason: {nodes_below_threshold} nodes had scores below threshold, "
+                          f"{contributions_below_threshold}/{total_neighbors} contributions were below threshold")
 
+        # Report on target node coverage
+        if target_nodes is not None and verbose:
+            print(f"Reached {len(reached_targets)} out of {len(target_node_set)} target nodes")
+            if len(reached_targets) == 0:
+                print("WARNING: No target nodes reached during propagation!")
+                # Check if any targets are reachable at all
+                for target in list(target_node_set)[:5]:
+                    try:
+                        shortest_path_length = nx.shortest_path_length(graph, source_node, target) \
+                            if nx.has_path(graph, source_node, target) else "No path"
+                        print(f"  Distance to target {target}: {shortest_path_length}")
+                    except nx.NetworkXNoPath:
+                        print(f"  No path to target {target}")
+        
         # If target_nodes is provided, filter scores to only include those nodes
         if target_nodes is not None:
             filtered_scores = {node_id: score for node_id, score in scores.items() if node_id in target_nodes}
