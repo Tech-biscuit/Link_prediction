@@ -747,7 +747,7 @@ def main():
     baseline.load_and_precompute()
 
     # Train the model (limit to 1 user for faster debugging)
-    val_auc, val_pr = baseline.train(max_users=100)
+    val_auc, val_pr = baseline.train(max_users=10)
 
     # Save the model if training was successful
     if val_auc > 0:
