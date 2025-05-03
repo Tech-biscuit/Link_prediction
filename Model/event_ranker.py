@@ -16,6 +16,11 @@ from datetime import datetime
 from Model.temporal_geo_filter import normalize_location  # We'll reimplement filtering logic
 from Model.link_prediction import get_link_predictor
 
+# Add imports for other scoring components
+from Model.interest_overlap import compute_interest_scores, build_user_profiles, InterestParams
+from Model.temporal_overlap import time_compat_scores
+from Model.demographics_module import compute_demographics_scores, load_user_demographics, build_event_profiles
+
 
 def debug_user_connectivity(graph, user_id):
     """
@@ -276,6 +281,398 @@ def compute_social_scores_for_events(G, user_id, event_attendees, algorithm="kat
     return social_scores, details
 
 
+def compute_interest_scores_for_events(user_id, filtered_events, train_file, events_file):
+    """
+    Compute interest scores for filtered events based on content overlap.
+
+    Parameters:
+    -----------
+    user_id : int
+        The ID of the user for whom we're computing interest scores
+    filtered_events : pandas.DataFrame
+        DataFrame of filtered events
+    train_file : str
+        Path to the training data file with user interests
+    events_file : str
+        Path to the events data file with content features
+
+    Returns:
+    --------
+    dict
+        A dictionary mapping event IDs to their interest scores
+    """
+    print(f"\nComputing interest scores for user {user_id}")
+    start_time = time.time()
+
+    # Load training data and events
+    train_df = pd.read_csv(train_file)
+    events_df = pd.read_csv(events_file)
+
+    # Initialize parameters for interest scoring
+    params = InterestParams(
+        decay_half_life_days=30.0,
+        weighting="tfidf",
+        now=datetime.utcnow()
+    )
+
+    # Build user profiles from training data
+    user_profiles = build_user_profiles(train_df, events_df, params, verbose=True)
+
+    # Compute interest scores for filtered events
+    if not filtered_events.empty:
+        interest_scores = compute_interest_scores(
+            user_id, user_profiles, filtered_events, params, verbose=True
+        )
+    else:
+        interest_scores = {}
+        print("No filtered events to score")
+
+    elapsed_time = time.time() - start_time
+    print(f"Interest score computation completed in {elapsed_time:.2f} seconds")
+
+    return interest_scores
+
+
+def compute_temporal_scores_for_events(user_id, filtered_events, train_file, events_file):
+    """
+    Compute temporal compatibility scores for filtered events.
+
+    Parameters:
+    -----------
+    user_id : int
+        The ID of the user for whom we're computing temporal scores
+    filtered_events : pandas.DataFrame
+        DataFrame of filtered events
+    train_file : str
+        Path to training data with user's past "yes" events
+    events_file : str
+        Path to events data file
+
+    Returns:
+    --------
+    dict
+        A dictionary mapping event IDs to their temporal compatibility scores
+    """
+    print(f"\nComputing temporal compatibility scores for user {user_id}")
+    start_time = time.time()
+
+    # Load training data for user's past "yes" events
+    train_df = pd.read_csv(train_file)
+    events_df = pd.read_csv(events_file)
+
+    # Filter training data for this user's "yes" responses
+    user_yes_events = train_df[(train_df['user'] == user_id) & (train_df['interested'] == 1)]
+
+    # Get past "yes" events with their details
+    past_yes_events = []
+    if not user_yes_events.empty:
+        # Convert event IDs to strings to match with events dataframe
+        user_yes_events['event'] = user_yes_events['event'].astype(str)
+        events_df['event_id'] = events_df['event_id'].astype(str)
+        
+        # Join with events to get full details
+        for _, row in user_yes_events.iterrows():
+            event_id = row['event']
+            event_data = events_df[events_df['event_id'] == event_id]
+            
+            if not event_data.empty:
+                event_dict = event_data.iloc[0].to_dict()
+                event_dict['timestamp'] = row['timestamp']  # Add interaction timestamp
+                past_yes_events.append(event_dict)
+
+    print(f"Found {len(past_yes_events)} past 'yes' events for user {user_id}")
+
+    # Convert filtered events to list of dictionaries for scoring
+    candidate_events = []
+    for _, row in filtered_events.iterrows():
+        candidate_events.append(row.to_dict())
+
+    # Compute temporal compatibility scores
+    temporal_scores = time_compat_scores(
+        user_id, past_yes_events, candidate_events, λ=1.0, verbose=True
+    )
+
+    elapsed_time = time.time() - start_time
+    print(f"Temporal score computation completed in {elapsed_time:.2f} seconds")
+
+    return temporal_scores
+
+
+def compute_demographic_scores_for_events(user_id, filtered_events, users_file, event_attendees):
+    """
+    Compute demographic compatibility scores for filtered events.
+
+    Parameters:
+    -----------
+    user_id : int
+        The ID of the user for whom we're computing demographic scores
+    filtered_events : pandas.DataFrame
+        DataFrame of filtered events
+    users_file : str
+        Path to users.csv with demographic information
+    event_attendees : dict
+        Dictionary mapping event IDs to attendee information
+
+    Returns:
+    --------
+    dict
+        A dictionary mapping event IDs to their demographic scores
+    """
+    print(f"\nComputing demographic scores for user {user_id}")
+    start_time = time.time()
+
+    # Load user demographics
+    user_demo_df, languages = load_user_demographics(
+        users_file, top_n_languages=10, current_year=2025
+    )
+
+    # Build event demographic profiles
+    event_profiles = build_event_profiles(
+        filtered_events, event_attendees, user_demo_df, languages
+    )
+
+    # Get list of event IDs
+    event_ids = filtered_events['event_id'].astype(str).tolist()
+
+    # Compute demographic scores
+    demographic_scores = compute_demographics_scores(
+        user_id, event_ids, user_demo_df, event_profiles, languages,
+        w_age=0.7, w_lang=0.3
+    )
+
+    elapsed_time = time.time() - start_time
+    print(f"Demographic score computation completed in {elapsed_time:.2f} seconds")
+
+    return demographic_scores
+
+
+def combine_scores(social_scores, interest_scores, temporal_scores, demographic_scores, 
+                   w_social=0.4, w_interest=0.3, w_temporal=0.2, w_demographic=0.1,
+                   min_score_threshold=0.0):
+    """
+    Combine different score components into a single ranking score.
+
+    Parameters:
+    -----------
+    social_scores : dict
+        Dictionary mapping event IDs to social scores
+    interest_scores : dict
+        Dictionary mapping event IDs to interest scores
+    temporal_scores : dict
+        Dictionary mapping event IDs to temporal scores
+    demographic_scores : dict
+        Dictionary mapping event IDs to demographic scores
+    w_social : float, optional
+        Weight for social score (default: 0.4)
+    w_interest : float, optional
+        Weight for interest score (default: 0.3)
+    w_temporal : float, optional
+        Weight for temporal score (default: 0.2)
+    w_demographic : float, optional
+        Weight for demographic score (default: 0.1)
+    min_score_threshold : float, optional
+        Minimum score threshold to include (default: 0.0)
+
+    Returns:
+    --------
+    dict
+        Dictionary mapping event IDs to combined scores
+    dict
+        Dictionary with detailed component scores for each event
+    """
+    print(f"\nCombining scores with weights: social={w_social}, interest={w_interest}, "
+          f"temporal={w_temporal}, demographic={w_demographic}")
+
+    # Normalize weights to sum to 1.0
+    total_weight = w_social + w_interest + w_temporal + w_demographic
+    if total_weight != 1.0:
+        w_social /= total_weight
+        w_interest /= total_weight
+        w_temporal /= total_weight
+        w_demographic /= total_weight
+        print(f"Normalized weights to sum to 1.0: social={w_social:.4f}, interest={w_interest:.4f}, "
+              f"temporal={w_temporal:.4f}, demographic={w_demographic:.4f}")
+
+    # Collect all unique event IDs
+    all_event_ids = set()
+    all_event_ids.update(social_scores.keys())
+    all_event_ids.update(interest_scores.keys())
+    all_event_ids.update(temporal_scores.keys())
+    all_event_ids.update(demographic_scores.keys())
+
+    # Combine scores
+    combined_scores = {}
+    score_details = {}
+
+    for event_id in all_event_ids:
+        # Get component scores (default to 0.0 if missing)
+        social = social_scores.get(event_id, 0.0)
+        interest = interest_scores.get(event_id, 0.0)
+        temporal = temporal_scores.get(event_id, 0.0)
+        demographic = demographic_scores.get(event_id, 0.0)
+
+        # Compute weighted sum
+        combined_score = (
+            w_social * social +
+            w_interest * interest +
+            w_temporal * temporal +
+            w_demographic * demographic
+        )
+
+        # Apply threshold
+        if combined_score >= min_score_threshold:
+            combined_scores[event_id] = combined_score
+            score_details[event_id] = {
+                'combined_score': combined_score,
+                'social_score': social,
+                'interest_score': interest,
+                'temporal_score': temporal,
+                'demographic_score': demographic
+            }
+
+    print(f"Combined {len(combined_scores)} events with scores above threshold {min_score_threshold}")
+
+    # Print score statistics
+    if combined_scores:
+        scores = list(combined_scores.values())
+        component_stats = {
+            'social': list(social_scores.values()) if social_scores else [0],
+            'interest': list(interest_scores.values()) if interest_scores else [0],
+            'temporal': list(temporal_scores.values()) if temporal_scores else [0],
+            'demographic': list(demographic_scores.values()) if demographic_scores else [0],
+            'combined': scores
+        }
+
+        print("\nScore statistics:")
+        for component, values in component_stats.items():
+            if values:
+                print(f"  {component.capitalize()}: min={min(values):.4f}, max={max(values):.4f}, "
+                      f"mean={np.mean(values):.4f}, nonzero={sum(1 for v in values if v > 0)}/{len(values)}")
+
+    return combined_scores, score_details
+
+
+def analyze_combined_scores(combined_scores, score_details, filtered_events, top_n=10):
+    """
+    Analyze combined scores and return top events with details.
+
+    Parameters:
+    -----------
+    combined_scores : dict
+        Dictionary mapping event IDs to combined scores
+    score_details : dict
+        Dictionary with detailed component scores for each event
+    filtered_events : pandas.DataFrame
+        DataFrame of filtered events
+    top_n : int, optional
+        Number of top events to show (default: 10)
+
+    Returns:
+    --------
+    pandas.DataFrame
+        DataFrame of events with scores, sorted by combined score
+    """
+    if not combined_scores:
+        print("No combined scores to analyze")
+        return pd.DataFrame()
+
+    print(f"\nCombined score analysis for {len(combined_scores)} events:")
+
+    # Basic statistics
+    scores = list(combined_scores.values())
+    print(f"Score statistics:")
+    print(f"  Min: {min(scores):.6f}")
+    print(f"  Max: {max(scores):.6f}")
+    print(f"  Mean: {np.mean(scores):.6f}")
+    print(f"  Median: {np.median(scores):.6f}")
+    print(f"  Non-zero scores: {sum(1 for s in scores if s > 0)}/{len(scores)}")
+
+    # Create a DataFrame with the scores
+    score_df = pd.DataFrame({
+        'event_id': list(combined_scores.keys()),
+        'combined_score': list(combined_scores.values())
+    })
+
+    # Add component scores
+    for event_id, details in score_details.items():
+        for component, score in details.items():
+            if component != 'combined_score':  # Skip the combined score which we already added
+                score_df.loc[score_df['event_id'] == event_id, component] = score
+
+    # Merge with filtered events
+    filtered_events['event_id'] = filtered_events['event_id'].astype(str)
+    events_with_scores = pd.merge(
+        filtered_events,
+        score_df,
+        on='event_id',
+        how='inner'
+    )
+
+    # Sort by combined score
+    events_with_scores = events_with_scores.sort_values(by='combined_score', ascending=False)
+
+    # Save top events visualization
+    plt.figure(figsize=(12, 8))
+    
+    top_events = events_with_scores.head(min(top_n, len(events_with_scores)))
+    components = ['social_score', 'interest_score', 'temporal_score', 'demographic_score']
+    colors = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728']
+    
+    indices = np.arange(len(top_events))
+    bar_width = 0.2
+    
+    for i, (component, color) in enumerate(zip(components, colors)):
+        plt.bar(indices + i * bar_width, top_events[component], 
+                width=bar_width, label=component.replace('_score', ''), color=color)
+    
+    plt.xlabel('Events (ranked by combined score)')
+    plt.ylabel('Component Scores')
+    plt.title('Score Components for Top Events')
+    plt.xticks(indices + bar_width * 1.5, [f"E{i+1}" for i in range(len(top_events))])
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig('Results/top_events_scores.png')
+    print(f"Saved top events visualization to 'Results/top_events_scores.png'")
+
+    # Print top events details
+    print(f"\nTop {len(top_events)} events by combined score:")
+    for i, (_, event) in enumerate(top_events.iterrows(), 1):
+        event_id = event['event_id']
+        combined = event['combined_score']
+        
+        # Extract basic event info
+        event_time = event['start_time']
+        city = event['city'] if pd.notna(event['city']) else "Unknown"
+        country = event['country'] if pd.notna(event['country']) else "Unknown"
+        
+        # Get component scores
+        social = event.get('social_score', 0.0)
+        interest = event.get('interest_score', 0.0)
+        temporal = event.get('temporal_score', 0.0)
+        demographic = event.get('demographic_score', 0.0)
+        
+        # Print event details
+        print(f"{i}. Event {event_id} ({city}, {country}, {event_time})")
+        print(f"   Combined Score: {combined:.4f}")
+        print(f"   Components: social={social:.4f}, interest={interest:.4f}, "
+              f"temporal={temporal:.4f}, demographic={demographic:.4f}")
+
+    # Create a scatter plot of social vs. interest scores for utility analysis
+    plt.figure(figsize=(10, 8))
+    plt.scatter(events_with_scores['social_score'], events_with_scores['interest_score'], 
+                c=events_with_scores['combined_score'], cmap='viridis', alpha=0.7)
+    plt.colorbar(label='Combined Score')
+    plt.xlabel('Social Score')
+    plt.ylabel('Interest Score')
+    plt.title('Utility Analysis: Social vs. Interest Scores')
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig('Results/utility_scatter.png')
+    print(f"Saved utility analysis visualization to 'Results/utility_scatter.png'")
+
+    return events_with_scores
+
+
 def analyze_social_scores(social_scores, details, filtered_events, top_n=10):
     """
     Analyze the social scores for events.
@@ -375,17 +772,18 @@ def analyze_social_scores(social_scores, details, filtered_events, top_n=10):
     plt.xlabel('Social Score')
     plt.ylabel('Number of Events')
     plt.grid(True, alpha=0.3)
-    plt.savefig('social_score_distribution.png')
-    print(f"\nSaved social score distribution histogram to 'social_score_distribution.png'")
+    plt.savefig('Results/social_score_distribution.png')
+    print(f"\nSaved social score distribution histogram to 'Results/social_score_distribution.png'")
 
     return events_with_scores
 
 
-def recommend_events(user_id, users_file, events_file, graph_file, event_attendees_file,
+def recommend_events(user_id, users_file, events_file, graph_file, event_attendees_file, train_file,
                      yes_weight=1.0, maybe_weight=0.3, top_n=10, geo_filter=True, city_match_only=False,
-                     algorithm="katz", **algorithm_params):
+                     algorithm="katz", w_social=0.4, w_interest=0.3, w_temporal=0.2, w_demographic=0.1,
+                     **algorithm_params):
     """
-    End-to-end event recommendation process using temporal, geographic, and social filtering.
+    End-to-end event recommendation process using combined multi-component scoring.
 
     Parameters:
     -----------
@@ -399,6 +797,8 @@ def recommend_events(user_id, users_file, events_file, graph_file, event_attende
         Path to pre-built user-user graph pickle file
     event_attendees_file : str
         Path to event_attendees.csv file
+    train_file : str
+        Path to training data file with user interests
     yes_weight : float, optional
         Weight for confirmed attendees (default: 1.0)
     maybe_weight : float, optional
@@ -411,15 +811,21 @@ def recommend_events(user_id, users_file, events_file, graph_file, event_attende
         Whether to only match events in the same city (default: False)
     algorithm : str, optional
         Link prediction algorithm to use (default: "katz")
+    w_social : float, optional
+        Weight for social component in final ranking (default: 0.4)
+    w_interest : float, optional
+        Weight for interest component in final ranking (default: 0.3)
+    w_temporal : float, optional
+        Weight for temporal component in final ranking (default: 0.2)
+    w_demographic : float, optional
+        Weight for demographic component in final ranking (default: 0.1)
     **algorithm_params : dict
         Additional parameters for the link prediction algorithm
 
     Returns:
     --------
     pandas.DataFrame
-        DataFrame of recommended events with social scores
-    dict
-        Dictionary of social scores for all events
+        DataFrame of recommended events with combined scores
     dict
         Dictionary with detailed scoring information for events
     """
@@ -449,7 +855,7 @@ def recommend_events(user_id, users_file, events_file, graph_file, event_attende
         print(f"Loaded {len(users_df)} users and {len(events_df)} events")
     except Exception as e:
         print(f"Error loading data: {e}")
-        return pd.DataFrame(), {}, {}
+        return pd.DataFrame(), {}
 
     # Step 1: Filter events temporally and geographically
     print(f"Step 1: Filtering events for user {user_id}")
@@ -463,7 +869,7 @@ def recommend_events(user_id, users_file, events_file, graph_file, event_attende
 
     if filtered_events.empty:
         print("No events found after filtering. Cannot proceed with recommendations.")
-        return pd.DataFrame(), {}, {}
+        return pd.DataFrame(), {}
 
     # Step 2: Load the user-user graph
     print("\nStep 2: Loading user-user social graph")
@@ -476,10 +882,10 @@ def recommend_events(user_id, users_file, events_file, graph_file, event_attende
         except Exception as e:
             print(f"Error loading graph: {e}")
             print(f"Please rebuild the graph using user_graph_builder.py")
-            return pd.DataFrame(), {}, {}
+            return pd.DataFrame(), {}
     else:
         print(f"Graph file {graph_file} not found. Please run user_graph_builder.py first.")
-        return pd.DataFrame(), {}, {}
+        return pd.DataFrame(), {}
 
     # Step 3: Extract attendee information for filtered events
     print("\nStep 3: Extracting attendee information for filtered events")
@@ -487,7 +893,7 @@ def recommend_events(user_id, users_file, events_file, graph_file, event_attende
 
     if not event_attendees:
         print("No attendee information found for filtered events. Cannot calculate social scores.")
-        return filtered_events, {}, {}
+        return filtered_events, {}
 
     # Step 4: Create predictor and optimize parameters if needed
     print(f"\nStep 4: Setting up link prediction with {algorithm} algorithm")
@@ -513,7 +919,7 @@ def recommend_events(user_id, users_file, events_file, graph_file, event_attende
 
     # Step 5: Compute social scores
     print(f"\nStep 5: Computing social scores for filtered events using {algorithm}")
-    social_scores, details = compute_social_scores_for_events(
+    social_scores, social_details = compute_social_scores_for_events(
         user_graph,
         user_id,
         event_attendees,
@@ -523,14 +929,40 @@ def recommend_events(user_id, users_file, events_file, graph_file, event_attende
         **algorithm_params
     )
 
-    # Step 6: Analyze results and return recommendations
-    print("\nStep 6: Analyzing social scores and generating recommendations")
-    recommendations = analyze_social_scores(social_scores, details, filtered_events, top_n=top_n)
+    # Step 6: Compute interest scores
+    print("\nStep 6: Computing interest scores")
+    interest_scores = compute_interest_scores_for_events(
+        user_id, filtered_events, train_file, events_file
+    )
+
+    # Step 7: Compute temporal compatibility scores
+    print("\nStep 7: Computing temporal compatibility scores")
+    temporal_scores = compute_temporal_scores_for_events(
+        user_id, filtered_events, train_file, events_file
+    )
+
+    # Step 8: Compute demographic scores
+    print("\nStep 8: Computing demographic scores")
+    demographic_scores = compute_demographic_scores_for_events(
+        user_id, filtered_events, users_file, event_attendees
+    )
+
+    # Step 9: Combine scores and generate final ranking
+    print("\nStep 9: Combining scores and generating final ranking")
+    combined_scores, score_details = combine_scores(
+        social_scores, interest_scores, temporal_scores, demographic_scores,
+        w_social=w_social, w_interest=w_interest, 
+        w_temporal=w_temporal, w_demographic=w_demographic
+    )
+
+    # Step 10: Analyze results and return recommendations
+    print("\nStep 10: Analyzing combined scores and generating recommendations")
+    recommendations = analyze_combined_scores(combined_scores, score_details, filtered_events, top_n=top_n)
 
     total_time = time.time() - total_start_time
     print(f"\nRecommendation process completed in {total_time:.2f} seconds")
 
-    return recommendations, social_scores, details
+    return recommendations, score_details
 
 
 def filter_events_for_user_in_memory(user_id, users_df, events_df, geo_filter=True, city_match_only=False, verbose=True):
@@ -722,11 +1154,12 @@ def select_random_user(users_file, graph_file=None, min_degree=1):
 
 if __name__ == "__main__":
     # File paths - adjust as needed for your environment
-    base_path = "/Users/Tim/PycharmProjects/automatic-octo-broccoli/Dataset/event-recommendation-engine-challenge/untitled folder/"
+    base_path = "/Users/Tim/PycharmProjects/automatic-octo-broccoli/Dataset/event-recommendation-engine-challenge/"
     users_file = f"{base_path}users.csv"
     events_file = f"{base_path}events.csv"
     graph_file = f"{base_path}user_graph.gpickle"
     event_attendees_file = f"{base_path}event_attendees.csv"
+    train_file = f"{base_path}train.csv"
 
     # Check if graph exists, exit if not found
     if not os.path.exists(graph_file):
@@ -749,18 +1182,23 @@ if __name__ == "__main__":
     # user_id = 3464841089  # Uncomment to use a specific user ID
 
     # Generate recommendations
-    recommendations, social_scores, details = recommend_events(
+    recommendations, score_details = recommend_events(
         user_id,
         users_file,
         events_file,
         graph_file,
         event_attendees_file,
-        yes_weight=1.0,  # Weight for confirmed attendees
-        maybe_weight=0.3,  # Weight for maybe attendees
-        top_n=10,  # Show top 10 recommendations
-        geo_filter=True,  # Apply geographic filtering
-        city_match_only=False,  # Don't restrict to exact city match
-        algorithm="katz",  # Use Katz algorithm
-        max_depth=3,  # Maximum path length
-        threshold=1e-5  # Minimum contribution threshold
+        train_file,
+        yes_weight=1.0,          # Weight for confirmed attendees
+        maybe_weight=0.3,        # Weight for maybe attendees
+        top_n=10,                # Show top 10 recommendations
+        geo_filter=True,         # Apply geographic filtering
+        city_match_only=False,   # Don't restrict to exact city match
+        algorithm="katz",        # Use Katz algorithm
+        w_social=0.4,            # Weight for social score component
+        w_interest=0.3,          # Weight for interest score component
+        w_temporal=0.2,          # Weight for temporal score component
+        w_demographic=0.1,       # Weight for demographic score component
+        max_depth=3,             # Maximum path length for Katz
+        threshold=1e-5           # Minimum contribution threshold for Katz
     )

@@ -300,7 +300,7 @@ def save_graph(G, output_file):
         Path to save the graph
     """
     try:
-        # FIXED: Use pickle instead of other formats for compatibility with social_event_ranker.py
+        # FIXED: Use pickle instead of other formats for compatibility with event_ranker.py
         import pickle
         with open(output_file, 'wb') as f:
             pickle.dump(G, f)
@@ -317,7 +317,7 @@ def main():
     users_file = '/Dataset/event-recommendation-engine-challenge/users.csv'
     user_friends_file = '/Dataset/event-recommendation-engine-challenge/user_friends.csv'
 
-    # Set the output file path to match exactly what social_event_ranker.py expects
+    # Set the output file path to match exactly what event_ranker.py expects
     output_file = '/Dataset/event-recommendation-engine-challenge/user_graph.gpickle'
 
     # Build the graph

@@ -21,7 +21,7 @@ from Model.demographics_module import load_user_demographics, build_event_profil
 from Model.interest_overlap import build_user_profiles, compute_interest_scores, InterestParams
 from Model.temporal_geo_filter import normalize_location # Import only the normalize_location function
 from Model.temporal_overlap import time_compat_scores
-from Model.social_event_ranker import extract_attendee_lists, compute_social_scores_for_events
+from Model.event_ranker import extract_attendee_lists, compute_social_scores_for_events
 from Model.link_prediction import get_link_predictor
 
 
