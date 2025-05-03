@@ -552,7 +552,7 @@ def combine_scores(social_scores, interest_scores, temporal_scores, demographic_
     return combined_scores, score_details
 
 
-def analyze_combined_scores(combined_scores, score_details, filtered_events, top_n=10):
+def analyze_combined_scores(combined_scores, score_details, filtered_events, top_n=10, save_visualizations=True):
     """
     Analyze combined scores and return top events with details.
 
@@ -566,6 +566,8 @@ def analyze_combined_scores(combined_scores, score_details, filtered_events, top
         DataFrame of filtered events
     top_n : int, optional
         Number of top events to show (default: 10)
+    save_visualizations : bool, optional
+        Whether to save visualization plots (default: True)
 
     Returns:
     --------
@@ -611,64 +613,74 @@ def analyze_combined_scores(combined_scores, score_details, filtered_events, top
     # Sort by combined score
     events_with_scores = events_with_scores.sort_values(by='combined_score', ascending=False)
 
-    # Save top events visualization
-    plt.figure(figsize=(12, 8))
-    
-    top_events = events_with_scores.head(min(top_n, len(events_with_scores)))
-    components = ['social_score', 'interest_score', 'temporal_score', 'demographic_score']
-    colors = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728']
-    
-    indices = np.arange(len(top_events))
-    bar_width = 0.2
-    
-    for i, (component, color) in enumerate(zip(components, colors)):
-        plt.bar(indices + i * bar_width, top_events[component], 
-                width=bar_width, label=component.replace('_score', ''), color=color)
-    
-    plt.xlabel('Events (ranked by combined score)')
-    plt.ylabel('Component Scores')
-    plt.title('Score Components for Top Events')
-    plt.xticks(indices + bar_width * 1.5, [f"E{i+1}" for i in range(len(top_events))])
-    plt.legend()
-    plt.tight_layout()
-    plt.savefig('Results/top_events_scores.png')
-    print(f"Saved top events visualization to 'Results/top_events_scores.png'")
+    if save_visualizations:
+        # Save top events visualization
+        plt.figure(figsize=(12, 8))
+
+        top_events = events_with_scores.head(min(top_n, len(events_with_scores)))
+        components = ['social_score', 'interest_score', 'temporal_score', 'demographic_score']
+        colors = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728']
+
+        indices = np.arange(len(top_events))
+        bar_width = 0.2
+
+        for i, (component, color) in enumerate(zip(components, colors)):
+            plt.bar(indices + i * bar_width, top_events[component],
+                    width=bar_width, label=component.replace('_score', ''), color=color)
+
+        plt.xlabel('Events (ranked by combined score)')
+        plt.ylabel('Component Scores')
+        plt.title('Score Components for Top Events')
+        plt.xticks(indices + bar_width * 1.5, [f"E{i + 1}" for i in range(len(top_events))])
+        plt.legend()
+        plt.tight_layout()
+
+        # Create Results directory if it doesn't exist
+        if not os.path.exists('Results'):
+            os.makedirs('Results')
+
+        plt.savefig('Results/top_events_scores.png')
+        print(f"Saved top events visualization to 'Results/top_events_scores.png'")
+
+        # Create a scatter plot of social vs. interest scores for utility analysis
+        plt.figure(figsize=(10, 8))
+        plt.scatter(events_with_scores['social_score'], events_with_scores['interest_score'],
+                    c=events_with_scores['combined_score'], cmap='viridis', alpha=0.7)
+        plt.colorbar(label='Combined Score')
+        plt.xlabel('Social Score')
+        plt.ylabel('Interest Score')
+        plt.title('Utility Analysis: Social vs. Interest Scores')
+        plt.grid(True, alpha=0.3)
+        plt.tight_layout()
+        plt.savefig('Results/utility_scatter.png')
+        print(f"Saved utility analysis visualization to 'Results/utility_scatter.png'")
+    else:
+        # Close any figures without saving if visualizations are disabled
+        plt.close('all')
 
     # Print top events details
+    top_events = events_with_scores.head(min(top_n, len(events_with_scores)))
     print(f"\nTop {len(top_events)} events by combined score:")
     for i, (_, event) in enumerate(top_events.iterrows(), 1):
         event_id = event['event_id']
         combined = event['combined_score']
-        
+
         # Extract basic event info
         event_time = event['start_time']
         city = event['city'] if pd.notna(event['city']) else "Unknown"
         country = event['country'] if pd.notna(event['country']) else "Unknown"
-        
+
         # Get component scores
         social = event.get('social_score', 0.0)
         interest = event.get('interest_score', 0.0)
         temporal = event.get('temporal_score', 0.0)
         demographic = event.get('demographic_score', 0.0)
-        
+
         # Print event details
         print(f"{i}. Event {event_id} ({city}, {country}, {event_time})")
         print(f"   Combined Score: {combined:.4f}")
         print(f"   Components: social={social:.4f}, interest={interest:.4f}, "
               f"temporal={temporal:.4f}, demographic={demographic:.4f}")
-
-    # Create a scatter plot of social vs. interest scores for utility analysis
-    plt.figure(figsize=(10, 8))
-    plt.scatter(events_with_scores['social_score'], events_with_scores['interest_score'], 
-                c=events_with_scores['combined_score'], cmap='viridis', alpha=0.7)
-    plt.colorbar(label='Combined Score')
-    plt.xlabel('Social Score')
-    plt.ylabel('Interest Score')
-    plt.title('Utility Analysis: Social vs. Interest Scores')
-    plt.grid(True, alpha=0.3)
-    plt.tight_layout()
-    plt.savefig('Results/utility_scatter.png')
-    print(f"Saved utility analysis visualization to 'Results/utility_scatter.png'")
 
     return events_with_scores
 
@@ -781,7 +793,7 @@ def analyze_social_scores(social_scores, details, filtered_events, top_n=10):
 def recommend_events(user_id, users_file, events_file, graph_file, event_attendees_file, train_file,
                      yes_weight=1.0, maybe_weight=0.3, top_n=10, geo_filter=True, city_match_only=False,
                      algorithm="katz", w_social=0.4, w_interest=0.3, w_temporal=0.2, w_demographic=0.1,
-                     **algorithm_params):
+                     save_visualizations=True, **algorithm_params):
     """
     End-to-end event recommendation process using combined multi-component scoring.
 
@@ -957,7 +969,13 @@ def recommend_events(user_id, users_file, events_file, graph_file, event_attende
 
     # Step 10: Analyze results and return recommendations
     print("\nStep 10: Analyzing combined scores and generating recommendations")
-    recommendations = analyze_combined_scores(combined_scores, score_details, filtered_events, top_n=top_n)
+    recommendations = analyze_combined_scores(
+        combined_scores,
+        score_details,
+        filtered_events,
+        top_n=top_n,
+        save_visualizations=save_visualizations
+    )
 
     total_time = time.time() - total_start_time
     print(f"\nRecommendation process completed in {total_time:.2f} seconds")

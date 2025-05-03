@@ -374,7 +374,7 @@ def compute_interest_scores(
     if user not in user_profiles:
         if verbose:
             print(f"User {user} has no interest profile, returning zero scores")
-        return {str(event): 0.0 for event in candidate_events_df['event']}
+        return {str(event): 0.0 for event in candidate_events_df['event_id']}
 
     # Get user profile
     user_profile = user_profiles[user]

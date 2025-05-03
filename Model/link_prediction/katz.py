@@ -83,7 +83,7 @@ class KatzPredictor(LinkPredictor):
 
         # Initialize depth counter
         depth = 0
-        
+
         # Setup target tracking
         target_node_set = set(target_nodes) if target_nodes is not None else None
         reached_targets = set()
@@ -111,7 +111,7 @@ class KatzPredictor(LinkPredictor):
             nodes_below_threshold = 0
             contributions_below_threshold = 0
             total_neighbors = 0
-            
+
             # For each node in the current frontier
             for node, node_score in current_frontier.items():
                 # Skip if the contribution is too small
@@ -124,7 +124,7 @@ class KatzPredictor(LinkPredictor):
                 # Get neighbors of the current node
                 neighbors = list(graph.neighbors(node))
                 total_neighbors += len(neighbors)
-                
+
                 for neighbor in neighbors:
                     # Skip self-loops
                     if neighbor == source_node:
@@ -138,10 +138,11 @@ class KatzPredictor(LinkPredictor):
 
                     # Debug output for first few neighbors at step 1
                     if depth == 1 and verbose and neighbors.index(neighbor) < 5:
-                        print(f"  DEBUG: Node {node} -> Neighbor {neighbor}: contribution={contribution:.6f}, threshold={threshold}")
+                        print(
+                            f"  DEBUG: Node {node} -> Neighbor {neighbor}: contribution={contribution:.6f}, threshold={threshold}")
 
-                    # Skip insignificant contributions - use <= instead of < to fix threshold boundary issue
-                    if contribution <= threshold:  # IMPORTANT FIX: Changed from < to <= 
+                    # Skip insignificant contributions
+                    if contribution <= threshold:
                         contributions_below_threshold += 1
                         if verbose and depth == 1 and neighbors.index(neighbor) < 5:
                             print(f"  DEBUG: Skipping contribution to {neighbor} - {contribution:.6f} <= {threshold}")
@@ -152,12 +153,13 @@ class KatzPredictor(LinkPredictor):
 
                     # Update the cumulative score for this neighbor
                     scores[neighbor] += contribution
-                    
+
                     # Track if we've reached a target node
                     if target_node_set is not None and neighbor in target_node_set:
-                        reached_targets.add(neighbor)
-                        if verbose and neighbor not in reached_targets:
-                            print(f"  DEBUG: Reached target node {neighbor} with score {scores[neighbor]:.6f}")
+                        if neighbor not in reached_targets:
+                            reached_targets.add(neighbor)
+                            if verbose:
+                                print(f"  DEBUG: Reached target node {neighbor} with score {scores[neighbor]:.6f}")
 
             # Move to the next frontier
             current_frontier = next_frontier
@@ -181,20 +183,29 @@ class KatzPredictor(LinkPredictor):
             print(f"Reached {len(reached_targets)} out of {len(target_node_set)} target nodes")
             if len(reached_targets) == 0:
                 print("WARNING: No target nodes reached during propagation!")
-                # Check if any targets are reachable at all
+                # FIXED: Safe distance checking - no more crashes
                 for target in list(target_node_set)[:5]:
-                    try:
-                        shortest_path_length = nx.shortest_path_length(graph, source_node, target) \
-                            if nx.has_path(graph, source_node, target) else "No path"
-                        print(f"  Distance to target {target}: {shortest_path_length}")
-                    except nx.NetworkXNoPath:
-                        print(f"  No path to target {target}")
-        
-        # If target_nodes is provided, filter scores to only include those nodes
+                    if target in graph and source_node in graph:
+                        try:
+                            shortest_path_length = nx.shortest_path_length(graph, source_node, target)
+                            print(f"  Distance to target {target}: {shortest_path_length}")
+                        except nx.NetworkXNoPath:
+                            print(f"  No path to target {target}")
+                    else:
+                        print(f"  Target {target} not in graph")
+
+        # If target_nodes is provided, return scores for ALL requested nodes (including zeros)
         if target_nodes is not None:
-            filtered_scores = {node_id: score for node_id, score in scores.items() if node_id in target_nodes}
+            filtered_scores = {}
+            for node_id in target_nodes:
+                # Return 0.0 for nodes that weren't reached or aren't in the graph
+                filtered_scores[node_id] = scores.get(node_id, 0.0)
+
             if verbose:
+                reached_count = sum(1 for score in filtered_scores.values() if score > 0)
                 print(f"Filtered scores to {len(filtered_scores)} target nodes out of {len(scores)} reached nodes")
+                print(f"Non-zero scores: {reached_count}/{len(filtered_scores)}")
+
             return filtered_scores
 
         return scores
