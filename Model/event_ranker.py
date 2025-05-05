@@ -789,6 +789,43 @@ def analyze_social_scores(social_scores, details, filtered_events, top_n=10):
 
     return events_with_scores
 
+def normalize_social_scores(social_scores):
+    """
+    Normalize social scores using log transformation followed by min-max normalization.
+    This handles the tiny magnitude of Katz scores effectively.
+    """
+    if not social_scores or len(social_scores) == 0:
+        return {}
+
+    # Filter out zero scores for log transformation
+    non_zero_scores = {k: v for k, v in social_scores.items() if v > 0}
+
+    if not non_zero_scores:
+        # If all scores are zero, return uniform scores
+        return {event_id: 0.0 for event_id in social_scores}
+
+    # Apply log transformation
+    log_scores = {event_id: np.log(score) for event_id, score in non_zero_scores.items()}
+
+    # Get min and max of log scores
+    log_values = list(log_scores.values())
+    min_log = min(log_values)
+    max_log = max(log_values)
+
+    # Handle case where all log scores are identical
+    if max_log == min_log:
+        normalized = {event_id: 0.5 for event_id in social_scores}
+    else:
+        # Normalize log scores to [0, 1]
+        normalized = {}
+        for event_id in social_scores:
+            if event_id in log_scores:
+                normalized[event_id] = (log_scores[event_id] - min_log) / (max_log - min_log)
+            else:
+                # Assign 0 to original zero scores
+                normalized[event_id] = 0.0
+
+    return normalized
 
 def recommend_events(user_id, users_file, events_file, graph_file, event_attendees_file, train_file,
                      yes_weight=1.0, maybe_weight=0.3, top_n=10, geo_filter=True, city_match_only=False,
@@ -914,16 +951,40 @@ def recommend_events(user_id, users_file, events_file, graph_file, event_attende
 
         # Optimize parameters if not explicitly provided
         if 'beta' not in algorithm_params and algorithm == "katz":
-            print("Optimizing beta parameter for Katz computation")
-            optimized_params = predictor.optimize_parameters(user_graph, verbose=True)
+            print("Optimizing parameters for Katz computation")
+            
+            # Use local neighborhood-based parameter optimization
+            print("Using local neighborhood sampling for parameter optimization")
+            optimized_params = predictor.optimize_katz_locally(
+                user_graph, 
+                user_id, 
+                initial_radius=2,
+                min_nodes=1000,
+                max_radius=4,
+                verbose=True
+            )
+            
+            # If local optimization fails or we get warnings, try with adjusted parameters
+            if 'fallback' in optimized_params and optimized_params['fallback']:
+                print("Local optimization resulted in fallback parameters. Retrying with adjusted values.")
+                # Retry with slightly modified parameters
+                optimized_params = predictor.optimize_katz_locally(
+                    user_graph,
+                    user_id,
+                    initial_radius=3,
+                    min_nodes=2000,
+                    max_radius=5,
+                    verbose=True
+                )
+            
             # Update the predictor with optimized parameters
             predictor = get_link_predictor(algorithm, **optimized_params)
-            # Remember the optimized parameter for later use
+            # Remember the optimized parameters for later use
             algorithm_params.update(optimized_params)
-            print(f"Using optimized parameters: {optimized_params}")
+            print(f"Using locally optimized parameters: {optimized_params}")
     except ValueError as e:
         print(f"Error with link prediction algorithm: {e}")
-        print(f"Falling back to Katz algorithm")
+        print(f"Falling back to Katz algorithm with global parameter optimization")
         algorithm = "katz"
         predictor = get_link_predictor(algorithm)
         optimized_params = predictor.optimize_parameters(user_graph, verbose=True)
@@ -940,6 +1001,45 @@ def recommend_events(user_id, users_file, events_file, graph_file, event_attende
         maybe_weight=maybe_weight,
         **algorithm_params
     )
+    
+    # Check if we reached any target nodes
+    non_zero_scores = sum(1 for score in social_scores.values() if score > 0)
+    if non_zero_scores == 0 and algorithm == "katz":
+        print("\nWARNING: No target nodes were reached. This likely indicates parameter issues.")
+        print("Retrying with adjusted parameters (increased beta, reduced threshold)...")
+        
+        # Create a new predictor with adjusted parameters
+        fallback_params = {
+            "beta": min(algorithm_params.get("beta", 0.01) * 2.0, 0.1),  # Double beta but cap at 0.1
+            "max_depth": algorithm_params.get("max_depth", 3) + 1,       # Increase max_depth
+            "threshold": algorithm_params.get("threshold", 1e-5) / 10.0   # Reduce threshold by 10x
+        }
+        
+        print(f"Original parameters: beta={algorithm_params.get('beta', 0.01)}, " +
+              f"max_depth={algorithm_params.get('max_depth', 3)}, " +
+              f"threshold={algorithm_params.get('threshold', 1e-5)}")
+        print(f"Adjusted parameters: beta={fallback_params['beta']}, " +
+              f"max_depth={fallback_params['max_depth']}, " +
+              f"threshold={fallback_params['threshold']}")
+              
+        # Use new parameters for a second attempt
+        fallback_predictor = get_link_predictor(algorithm, **fallback_params)
+        social_scores, social_details = compute_social_scores_for_events(
+            user_graph,
+            user_id,
+            event_attendees,
+            algorithm=algorithm,
+            yes_weight=yes_weight,
+            maybe_weight=maybe_weight,
+            **fallback_params
+        )
+        
+        # Check if second attempt succeeded
+        non_zero_scores = sum(1 for score in social_scores.values() if score > 0)
+        print(f"Fallback attempt reached {non_zero_scores} target nodes")
+
+    # Normalize social scores before combining
+    normalized_social_scores = normalize_social_scores(social_scores)
 
     # Step 6: Compute interest scores
     print("\nStep 6: Computing interest scores")
@@ -962,7 +1062,7 @@ def recommend_events(user_id, users_file, events_file, graph_file, event_attende
     # Step 9: Combine scores and generate final ranking
     print("\nStep 9: Combining scores and generating final ranking")
     combined_scores, score_details = combine_scores(
-        social_scores, interest_scores, temporal_scores, demographic_scores,
+        normalized_social_scores, interest_scores, temporal_scores, demographic_scores,
         w_social=w_social, w_interest=w_interest, 
         w_temporal=w_temporal, w_demographic=w_demographic
     )
@@ -1168,7 +1268,6 @@ def select_random_user(users_file, graph_file=None, min_degree=1):
     random_user = random.choice(users_df['user_id'].tolist())
     print(f"Randomly selected user ID: {random_user}")
     return random_user
-
 
 if __name__ == "__main__":
     # File paths - adjust as needed for your environment

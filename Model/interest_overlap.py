@@ -313,15 +313,40 @@ def build_user_profiles(
 
         # Process each click
         for _, click in user_clicks.iterrows():
-            # Get raw count vector
-            event_vec = click[stem_cols].values.astype(float)
+            try:
+                # Get raw count vector - check for column presence to avoid KeyError
+                # Some columns might have different names after a merge
+                available_cols = [col for col in stem_cols if col in click.index]
+                
+                if not available_cols:
+                    # If stem columns aren't found with original names, check for alternative naming
+                    # Pattern might be like "c_1_x", "c_1_y" after merge operations
+                    potential_cols = [col for col in click.index if any(sc in col for sc in stem_cols)]
+                    if potential_cols:
+                        available_cols = potential_cols[:len(stem_cols)]
+                    else:
+                        print(f"Warning: No stem columns found for this click")
+                        continue
+                
+                event_vec = click[available_cols].values.astype(float)
+                
+                # If we found fewer columns than expected, pad with zeros
+                if len(available_cols) < len(stem_cols):
+                    padded_vec = np.zeros(len(stem_cols))
+                    padded_vec[:len(available_cols)] = event_vec
+                    event_vec = padded_vec
 
-            # Apply IDF if using TF-IDF
-            if idf is not None:
-                event_vec = event_vec * idf
+                # Apply IDF if using TF-IDF
+                if idf is not None:
+                    event_vec = event_vec * idf
 
-            # Apply time decay weight
-            profile_vec += click['weight'] * event_vec
+                # Apply time decay weight
+                profile_vec += click['weight'] * event_vec
+                
+            except Exception as e:
+                print(f"Error processing click: {e}")
+                print(f"Available columns: {click.index.tolist()[:10]}...")
+                continue
 
         # Skip if vector is all zeros
         if np.sum(profile_vec ** 2) > 0:

@@ -14,7 +14,6 @@ import numpy as np
 import random
 from .base import LinkPredictor
 
-
 class KatzPredictor(LinkPredictor):
     """
     Implementation of the Katz algorithm for link prediction.
@@ -25,7 +24,7 @@ class KatzPredictor(LinkPredictor):
     compute approximate Katz scores.
     """
 
-    def __init__(self, beta=0.005, max_depth=3, threshold=1e-4):
+    def __init__(self, beta=0.005, max_depth=3, threshold=1e-4, fallback=False):
         """
         Initialize the Katz predictor with given parameters.
 
@@ -38,10 +37,13 @@ class KatzPredictor(LinkPredictor):
             Maximum number of hops to explore (default: 3)
         threshold : float, optional
             Minimum contribution threshold for propagation (default: 1e-4)
+        fallback : bool, optional
+            Flag indicating if these are fallback parameters (default: False)
         """
         self.beta = beta
         self.max_depth = max_depth
         self.threshold = threshold
+        self.fallback = fallback
 
     def predict_links(self, graph, source_node, target_nodes=None, **kwargs):
         """
@@ -228,6 +230,8 @@ class KatzPredictor(LinkPredictor):
             - verbose: bool, whether to print verbose output
             - max_attempts: int, maximum sampling attempts
             - min_edges_ratio: float, minimum ratio of edges to nodes required
+            - user_id: if provided, will use local neighborhood sampling
+            - local: bool, whether to use local neighborhood sampling (default: False)
 
         Returns:
         --------
@@ -237,9 +241,17 @@ class KatzPredictor(LinkPredictor):
         verbose = kwargs.get('verbose', False)
         max_attempts = kwargs.get('max_attempts', 3)
         min_edges_ratio = kwargs.get('min_edges_ratio', 1.0)  # Minimum avg degree of 2
+        user_id = kwargs.get('user_id', None)
+        use_local = kwargs.get('local', False)
+        
+        # If user_id is provided and local sampling is requested, use local optimization
+        if user_id is not None and use_local:
+            if verbose:
+                print(f"Using local neighborhood sampling for user {user_id}")
+            return self.optimize_katz_locally(graph, user_id, **kwargs)
 
         if verbose:
-            print("Estimating optimal beta parameter with improved sampling...")
+            print("Estimating optimal beta parameter with global sampling...")
 
         # For small graphs, compute the exact largest eigenvalue
         if graph.number_of_nodes() <= 5000:
@@ -311,6 +323,207 @@ class KatzPredictor(LinkPredictor):
             print(f"All {max_attempts} sampling attempts failed. Using default beta = 0.005")
 
         return {"beta": 0.005}  # Default fallback
+        
+    def optimize_katz_locally(self, graph, user_id, initial_radius=2, min_nodes=1000, max_radius=4, **kwargs):
+        """
+        Optimize Katz parameters based on the local neighborhood of a specific user.
+        
+        Instead of sampling from the entire graph, this approach samples from the user's
+        local neighborhood where actual paths exist, leading to more appropriate parameter settings.
+        
+        Parameters:
+        -----------
+        graph : networkx.Graph
+            The graph to optimize parameters for
+        user_id : int or str
+            The user ID to optimize parameters for
+        initial_radius : int, optional
+            Initial radius for local neighborhood extraction (default: 2)
+        min_nodes : int, optional
+            Minimum nodes to extract in local neighborhood (default: 1000)
+        max_radius : int, optional
+            Maximum radius to consider (default: 4)
+        **kwargs : dict
+            Additional parameters including:
+            - verbose: bool, whether to print verbose output
+            - max_depth: int, maximum path length to consider
+            - threshold: float, minimum contribution threshold
+        
+        Returns:
+        --------
+        dict
+            Dictionary containing optimized parameters (including 'beta', 'max_depth', 'threshold')
+        """
+        verbose = kwargs.get('verbose', False)
+        
+        if verbose:
+            print(f"Optimizing Katz parameters locally for user {user_id}...")
+            
+        # Extract the local subgraph centered around the user
+        local_graph = self.extract_local_subgraph(
+            graph, user_id, 
+            initial_radius=initial_radius,
+            min_nodes=min_nodes, 
+            max_radius=max_radius,
+            verbose=verbose
+        )
+        
+        # If we couldn't extract a valid subgraph, fall back to global optimization
+        if local_graph.number_of_nodes() < 2:
+            if verbose:
+                print("Local subgraph extraction failed. Falling back to global optimization.")
+            return self.optimize_parameters(graph, **kwargs)
+            
+        # Print statistics about the local subgraph
+        if verbose:
+            n_nodes = local_graph.number_of_nodes()
+            n_edges = local_graph.number_of_edges()
+            avg_degree = 2 * n_edges / n_nodes if n_nodes > 0 else 0
+            
+            print(f"Local subgraph statistics:")
+            print(f"  Nodes: {n_nodes}")
+            print(f"  Edges: {n_edges}")
+            print(f"  Average degree: {avg_degree:.2f}")
+            print(f"  User degree: {local_graph.degree(user_id)}")
+            
+        # Compute eigenvalue for the local subgraph
+        try:
+            if verbose:
+                print("Computing eigenvalue for local subgraph...")
+                
+            A = scipy.sparse.csr_matrix(nx.adjacency_matrix(local_graph).astype(float))
+            lambda_max = scipy.sparse.linalg.eigs(A, k=1, return_eigenvectors=False)[0].real
+            
+            # Calculate beta as 90% of the theoretical maximum (1/λ_max)
+            beta = 0.9 / lambda_max
+            
+            if verbose:
+                print(f"Largest eigenvalue: {lambda_max:.4f}")
+                print(f"Locally optimized beta: {beta:.6f}")
+                
+            # Determine appropriate max_depth based on beta value
+            # For larger beta values, we can use smaller depths
+            if beta >= 0.05:
+                max_depth = 2
+            elif beta >= 0.02:
+                max_depth = 3
+            else:
+                max_depth = kwargs.get('max_depth', 3)
+                
+            # Determine appropriate threshold based on beta and max_depth
+            # For larger beta values or deeper paths, we need smaller thresholds
+            threshold = beta**(max_depth-1) / 10.0
+            threshold = max(threshold, 1e-6)  # Ensure reasonable minimum
+            
+            # Validate the parameters
+            validation_result = self.validate_parameters(
+                beta, max_depth, threshold, 
+                lambda_max=lambda_max,
+                avg_degree=avg_degree,
+                verbose=verbose
+            )
+            
+            if verbose:
+                if validation_result['valid']:
+                    print("Parameter validation passed.")
+                else:
+                    print(f"Parameter validation warnings: {validation_result['warnings']}")
+            
+            # Return optimized parameters without arbitrary capping
+            return {
+                "beta": beta,
+                "max_depth": max_depth,
+                "threshold": threshold,
+                "fallback": not validation_result['valid']  # Flag if validation failed
+            }
+            
+        except Exception as e:
+            if verbose:
+                print(f"Error computing local eigenvalue: {e}")
+                print("Falling back to default values...")
+                
+            # Default values as fallback
+            return {
+                "beta": 0.01,
+                "max_depth": 3,
+                "threshold": 1e-5,
+                "fallback": True  # Flag this as fallback parameters
+            }
+            
+    def validate_parameters(self, beta, max_depth, threshold, **kwargs):
+        """
+        Validate Katz parameters to ensure they're appropriate for the given graph structure.
+        
+        Parameters:
+        -----------
+        beta : float
+            The beta parameter to validate
+        max_depth : int
+            The maximum path length
+        threshold : float
+            The minimum contribution threshold
+        **kwargs : dict
+            Additional parameters for validation:
+            - lambda_max: float, largest eigenvalue (if available)
+            - avg_degree: float, average degree of the graph/subgraph
+            - verbose: bool, whether to print output
+            
+        Returns:
+        --------
+        dict
+            Validation result with 'valid' status and 'warnings' list
+        """
+        warnings = []
+        verbose = kwargs.get('verbose', False)
+        lambda_max = kwargs.get('lambda_max', None)
+        avg_degree = kwargs.get('avg_degree', None)
+        
+        # Initialize validation status
+        is_valid = True
+        
+        # 1. Check stability criterion (beta < 1/λ_max)
+        if lambda_max is not None:
+            stability_threshold = 1.0 / lambda_max
+            if beta >= stability_threshold:
+                warnings.append(f"Beta ({beta:.6f}) is not less than 1/λ_max ({stability_threshold:.6f}). This may cause instability.")
+                is_valid = False
+                
+        # 2. Estimate decay at target depths
+        for depth in range(1, max_depth + 1):
+            decay = beta**depth
+            if decay < threshold and depth < max_depth:
+                warnings.append(f"Beta^{depth} ({decay:.6f}) is below threshold ({threshold:.6f}). Paths of length {depth} will be pruned.")
+                
+        # 3. Check if max_depth is appropriate for the beta value
+        if beta < 0.01 and max_depth > 2:
+            warnings.append(f"Small beta ({beta:.6f}) with depth {max_depth} may result in excessive pruning. Consider increasing beta or decreasing depth.")
+        
+        # 4. Check if threshold is appropriate for the beta value and max_depth
+        min_contribution = beta**(max_depth - 1)
+        if threshold > min_contribution:
+            warnings.append(f"Threshold ({threshold:.6f}) is greater than the minimum contribution at depth {max_depth-1} ({min_contribution:.6f}). Increase beta or decrease threshold.")
+            
+        # 5. Check if parameters are appropriate for the graph's average degree
+        if avg_degree is not None:
+            # Sparse networks need larger beta values
+            if avg_degree < 10 and beta < 0.02:
+                warnings.append(f"Graph has low average degree ({avg_degree:.2f}) but beta is small ({beta:.6f}). Consider increasing beta.")
+            # Dense networks need smaller beta values    
+            elif avg_degree > 100 and beta > 0.02:
+                warnings.append(f"Graph has high average degree ({avg_degree:.2f}) but beta is large ({beta:.6f}). Consider decreasing beta.")
+        
+        if verbose:
+            if not warnings:
+                print("Parameter validation: All parameters appear appropriate.")
+            else:
+                print(f"Parameter validation: Found {len(warnings)} potential issues:")
+                for i, warning in enumerate(warnings, 1):
+                    print(f"  {i}. {warning}")
+                    
+        return {
+            "valid": is_valid,
+            "warnings": warnings
+        }
 
     def _smart_sample_subgraph(self, graph, target_size, verbose=False):
         """
@@ -422,4 +635,99 @@ class KatzPredictor(LinkPredictor):
             print(f"Final sampled subgraph has {subgraph.number_of_nodes()} nodes and " +
                   f"{subgraph.number_of_edges()} edges")
 
+        return subgraph
+        
+    def extract_local_subgraph(self, graph, user_id, initial_radius=2, min_nodes=1000, max_radius=4, verbose=False):
+        """
+        Extract a local neighborhood subgraph centered around a specific user.
+        
+        Instead of sampling the entire graph, this function creates a subgraph from
+        the local neighborhood where actual paths to target nodes are likely to exist.
+        
+        Parameters:
+        -----------
+        graph : networkx.Graph
+            The original full graph
+        user_id : int or str
+            The central user ID to build the local neighborhood around
+        initial_radius : int, optional
+            Initial radius (hop distance) to extract (default: 2)
+        min_nodes : int, optional
+            Minimum number of nodes to include in the subgraph (default: 1000)
+        max_radius : int, optional
+            Maximum radius to consider if min_nodes isn't reached (default: 4)
+        verbose : bool, optional
+            Whether to print verbose output
+            
+        Returns:
+        --------
+        networkx.Graph
+            A connected subgraph representing the user's local neighborhood
+        """
+        # Verify the user exists in the graph
+        if user_id not in graph:
+            if verbose:
+                print(f"User {user_id} not found in graph")
+            return nx.Graph()  # Return empty graph
+        
+        if verbose:
+            print(f"Extracting local neighborhood for user {user_id} with initial radius {initial_radius}")
+            print(f"Source user degree: {graph.degree(user_id)}")
+        
+        # Start with the initial radius
+        radius = initial_radius
+        subgraph = None
+        
+        # Extract ego networks with increasing radius until we have enough nodes
+        while radius <= max_radius:
+            if verbose:
+                print(f"Extracting {radius}-hop neighborhood...")
+            
+            # Extract the ego network (all nodes within radius hops)
+            nodes = set([user_id])
+            current_frontier = set([user_id])
+            
+            # BFS to find all nodes within radius hops
+            for hop in range(radius):
+                next_frontier = set()
+                for node in current_frontier:
+                    neighbors = set(graph.neighbors(node))
+                    next_frontier.update(neighbors - nodes)  # Add new neighbors
+                
+                nodes.update(next_frontier)
+                current_frontier = next_frontier
+                
+                if verbose and hop < radius - 1:  # Don't print for the last hop to avoid duplication
+                    print(f"  After hop {hop+1}: Found {len(nodes)} nodes")
+            
+            # Create the subgraph from collected nodes
+            subgraph = graph.subgraph(nodes)
+            
+            if verbose:
+                print(f"  {radius}-hop neighborhood has {subgraph.number_of_nodes()} nodes " +
+                     f"and {subgraph.number_of_edges()} edges")
+                
+                if subgraph.number_of_nodes() > 0:
+                    avg_degree = 2 * subgraph.number_of_edges() / subgraph.number_of_nodes()
+                    print(f"  Average degree: {avg_degree:.1f}")
+            
+            # Check if we've reached the minimum node threshold
+            if subgraph.number_of_nodes() >= min_nodes or radius >= max_radius:
+                break
+                
+            # Increase radius and try again
+            radius += 1
+        
+        # Get largest connected component if not connected
+        if not nx.is_connected(subgraph) and subgraph.number_of_nodes() > 0:
+            if verbose:
+                print(f"Subgraph is not connected. Extracting largest connected component...")
+                
+            largest_cc = max(nx.connected_components(subgraph), key=len)
+            subgraph = subgraph.subgraph(largest_cc)
+            
+            if verbose:
+                print(f"Largest connected component has {subgraph.number_of_nodes()} nodes " +
+                     f"and {subgraph.number_of_edges()} edges")
+        
         return subgraph

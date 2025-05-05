@@ -104,10 +104,54 @@ class LogisticBaseline:
             print(f"Error loading users file: {e}")
             self.users_df = pd.DataFrame()
         
-        # Load and preprocess events dataframe for filtering
+        # Load events dataframe
         try:
-            # Load all events at once - will be used for filtering
-            self.all_events_df = pd.read_csv(self.events_file)
+            self.events_df = pd.read_csv(self.events_file)
+            if self.verbose:
+                print(f"Loaded events dataframe with {len(self.events_df)} events")
+        except Exception as e:
+            print(f"Error loading events file: {e}")
+            self.events_df = pd.DataFrame()
+
+        # Load train dataframe
+        train_df = pd.read_csv(self.train_file)
+        if self.verbose:
+            print(f"Loaded training dataframe with {len(train_df)} rows")
+        
+        # ============= DATA MERGING =============
+        # Merge training data with event details
+        if self.verbose:
+            print("\nMerging training data with event details...")
+
+        # Ensure event IDs are strings for consistent matching
+        train_df['event'] = train_df['event'].astype(str)
+        self.events_df['event_id'] = self.events_df['event_id'].astype(str)
+        
+        # Merge train.csv with events.csv
+        self.merged_train_df = train_df.merge(
+            self.events_df,
+            left_on='event',
+            right_on='event_id',
+            how='inner'  # Only keep matches
+        )
+
+        if self.verbose:
+            print(f"Merged {len(self.merged_train_df)} records from {len(train_df)} training records")
+            print(f"Match rate: {len(self.merged_train_df)/len(train_df)*100:.1f}%")
+
+            # Check if merge was successful
+            if len(self.merged_train_df) == 0:
+                print("WARNING: No matches found after merging. Check if event IDs match correctly.")
+            
+            # Print schema information for debugging
+            print("\nMerged training dataframe columns and types:")
+            print(self.merged_train_df.dtypes)
+        # ============= END OF DATA MERGING =============
+            
+        # Create fully preprocessed events dataframe for filtering (from the merged events data)
+        try:
+            # Create a copy of events_df for filtering purposes
+            self.all_events_df = self.events_df.copy()
             # Convert start_time to datetime
             self.all_events_df['start_time'] = pd.to_datetime(self.all_events_df['start_time'], 
                                                             errors='coerce')
@@ -126,44 +170,30 @@ class LogisticBaseline:
             self.all_events_df['city_norm'] = self.all_events_df['normalized_location'].str.split().str[0]
             
             if self.verbose:
-                print(f"Loaded and preprocessed events dataframe with {len(self.all_events_df)} events")
+                print(f"Preprocessed events dataframe with {len(self.all_events_df)} events")
         except Exception as e:
-            print(f"Error loading events file: {e}")
+            print(f"Error preprocessing events dataframe: {e}")
             self.all_events_df = pd.DataFrame()
-        
-        # Load events dataframe for component use (this is the original code)
-        self.events_df = self.all_events_df.copy() if not self.all_events_df.empty else pd.DataFrame()
-        if self.verbose and not self.events_df.empty:
-            print(f"Using events dataframe with {len(self.events_df)} events for component calculations")
-
-        # Load train dataframe
-        train_df = pd.read_csv(self.train_file)
-        if self.verbose:
-            print(f"Loaded training dataframe with {len(train_df)} rows")
-            # Print schema information for debugging
-            print("\nTraining dataframe columns and types:")
-            print(train_df.dtypes)
 
         # Load user demographics
         self.user_demographics, self.languages = load_user_demographics(self.users_file)
 
-        # Build user interest profiles
+        # Build user interest profiles - use merged_train_df instead of separate dataframes
         params = InterestParams(decay_half_life_days=30.0, weighting="tfidf")
-        self.user_interest_profiles = build_user_profiles(train_df, self.events_df, params)
+        self.user_interest_profiles = build_user_profiles(self.merged_train_df, self.events_df, params)
 
         # Instead of processing ALL events, only process those that appear in train/test
         if self.verbose:
             print("\nPrefiltering events to only those in train/test datasets...")
 
-        train_test_events = set(train_df['event'].astype(str))
+        # Get event IDs from both train and test datasets
+        train_events = set(train_df['event'].astype(str))
         test_df = pd.read_csv(self.test_file)
-        train_test_events.update(test_df['event'].astype(str))
+        test_events = set(test_df['event'].astype(str))
+        train_test_events = train_events.union(test_events)
 
         if self.verbose:
             print(f"Found {len(train_test_events)} unique events in train/test datasets")
-            # Sample of event IDs from training data
-            print("Sample event IDs from training data:")
-            print(train_df['event'].astype(str).head())
 
         # Filter events to only those in train/test
         relevant_events = self.events_df[
@@ -173,16 +203,6 @@ class LogisticBaseline:
         if self.verbose:
             print(f"Processing {len(relevant_events)} relevant events " +
                   f"out of {len(self.events_df)} total events")
-            # Sample of event IDs from filtered events
-            print("Sample event IDs from events dataframe:")
-            print(self.events_df['event_id'].astype(str).head())
-
-            # Check for format differences
-            if not train_df.empty and not self.events_df.empty:
-                train_sample = train_df['event'].astype(str).iloc[0]
-                event_sample = self.events_df['event_id'].astype(str).iloc[0]
-                print(f"Training event ID sample format: '{train_sample}'")
-                print(f"Events DF ID sample format: '{event_sample}'")
 
         # Extract event attendees only for relevant events
         self.event_attendees = extract_attendee_lists(
@@ -198,8 +218,8 @@ class LogisticBaseline:
             self.languages
         )
 
-        # Extract user 'yes' history for temporal component
-        self.user_yes_history = self._extract_user_yes_history(train_df)
+        # Extract user 'yes' history for temporal component - use merged_train_df
+        self.user_yes_history = self._extract_user_yes_history(self.merged_train_df)
 
         if self.verbose:
             print("Pre-computation completed successfully")
@@ -411,46 +431,22 @@ class LogisticBaseline:
         except:
             print("Error in numeric conversion")
     
-    def _extract_user_yes_history(self, train_df):
-        """Extract events that users marked as 'yes' for temporal component."""
-        yes_events = train_df[train_df['interested'] == 1].copy()
-
-        # Normalize event IDs in both datasets to ensure consistent matching
-        yes_events['event_normalized'] = yes_events['event'].apply(self._normalize_id)
-        event_data = self.events_df[['event_id', 'start_time', 'city', 'country']].copy()
-        event_data['event_id_normalized'] = event_data['event_id'].apply(self._normalize_id)
-
+    def _extract_user_yes_history(self, merged_train_df):
+        """Extract events that users marked as 'yes' for temporal component using already merged data."""
+        # Filter for interested=1 events from the merged training dataframe
+        yes_events = merged_train_df[merged_train_df['interested'] == 1].copy()
+        
         if self.verbose:
-            print("\nDebug: Event ID matching for user history")
-            print(f"yes_events 'event' column type: {yes_events['event'].dtype}")
-            print(f"event_data 'event_id' column type: {event_data['event_id'].dtype}")
-            # Debug sample IDs before and after normalization
-            sample_yes = yes_events['event'].astype(str).head(3).tolist()
-            sample_yes_norm = yes_events['event_normalized'].head(3).tolist()
-            sample_events = event_data['event_id'].astype(str).head(3).tolist()
-            sample_events_norm = event_data['event_id_normalized'].head(3).tolist()
-            print(f"Sample yes event IDs (before norm): {sample_yes}")
-            print(f"Sample yes event IDs (after norm): {sample_yes_norm}")
-            print(f"Sample event_id (before norm): {sample_events}")
-            print(f"Sample event_id (after norm): {sample_events_norm}")
-
-        # Merge with events to get full event data using normalized IDs
-        yes_events = yes_events.merge(
-            event_data,
-            left_on='event_normalized',
-            right_on='event_id_normalized',
-            how='left'
-        )
-
-        # Check for any null values in the merged result
-        if self.verbose:
-            null_count = yes_events['start_time'].isna().sum()
-            print(f"Events with null start_time after merge: {null_count} out of {len(yes_events)}")
-            if null_count > 0:
-                print("This suggests some event IDs didn't match between datasets")
-                # Sample of unmatched IDs for debugging
-                unmatched = yes_events[yes_events['start_time'].isna()]['event_normalized'].head(5).tolist()
-                print(f"Sample unmatched normalized IDs: {unmatched}")
+            print("\nExtracting user 'yes' history from merged data")
+            print(f"Found {len(yes_events)} positive ('yes') events from {yes_events['user'].nunique()} users")
+            
+            # Check if merged data contains required columns
+            required_cols = ['user', 'event', 'start_time', 'city', 'country']
+            missing_cols = [col for col in required_cols if col not in yes_events.columns]
+            if missing_cols:
+                print(f"WARNING: Missing required columns in merged data: {missing_cols}")
+            else:
+                print("All required columns present in merged data")
 
         # Group by user and collect their yes events
         user_yes_events = {}
@@ -551,41 +547,39 @@ class LogisticBaseline:
         return features_df[feature_names]
 
     def _get_event_data(self, event_id):
-        """Retrieve event data for a specific event ID."""
+        """Retrieve event data for a specific event ID using merged data where available."""
+        event_id_str = str(event_id)
+        
         # Try to find the event in the events dataframe
         try:
-            # Try first as string matching
-            event_row = self.events_df[self.events_df['event_id'].astype(str) == str(event_id)]
-
-            # If not found, try as integer matching
-            if event_row.empty:
-                try:
-                    event_id_int = int(event_id)
-                    event_row = self.events_df[self.events_df['event_id'] == event_id_int]
-                except ValueError:
-                    pass
+            # Direct string match on event_id - more reliable with consistent types
+            event_row = self.events_df[self.events_df['event_id'].astype(str) == event_id_str]
+            
+            if event_row.empty and self.verbose:
+                print(f"Event {event_id_str} not found in events dataframe")
         except Exception as e:
-            print(f"Error in event lookup: {e}")
+            if self.verbose:
+                print(f"Error in event lookup: {e}")
             event_row = pd.DataFrame()
 
         if event_row.empty:
             # Return a default structure if event not found
             return {
-                'event_id': str(event_id),
+                'event_id': event_id_str,
                 'start_time': '2023-01-01T00:00:00Z',
                 'city': 'Unknown',
                 'country': 'Unknown',
-                'event': str(event_id)  # For temporal compatibility component
+                'event': event_id_str  # For temporal compatibility component
             }
         else:
             # Return the actual event data
             row = event_row.iloc[0]
             event_data = {
-                'event_id': str(event_id),
+                'event_id': event_id_str,
                 'start_time': row.get('start_time', '2023-01-01T00:00:00Z'),
                 'city': row.get('city', 'Unknown'),
                 'country': row.get('country', 'Unknown'),
-                'event': str(event_id),  # For temporal compatibility component
+                'event': event_id_str,  # For temporal compatibility component
             }
 
             # Include stem columns if they exist
@@ -601,8 +595,15 @@ class LogisticBaseline:
             return event_data
 
     def prepare_training_data(self, negative_ratio=1.0, max_users=None):
-        """Prepare training data with negative sampling and temporal/geo filtering."""
-        train_df = pd.read_csv(self.train_file)
+        """Prepare training data with negative sampling and temporal/geo filtering using the merged dataframe."""
+        # Use the merged_train_df that already has event data joined
+        if not hasattr(self, 'merged_train_df') or self.merged_train_df.empty:
+            if self.verbose:
+                print("WARNING: Merged training dataframe not available. Reload data with load_and_precompute().")
+            return pd.DataFrame()
+            
+        # Make a copy to avoid modifying the original
+        train_df = self.merged_train_df.copy()
 
         # For testing/debugging, limit to a subset of users
         if max_users is not None:
@@ -633,7 +634,7 @@ class LogisticBaseline:
             if self.verbose:
                 print(f"User has {len(user_interactions)} interactions in training data")
 
-            # Use optimized in-memory filtering instead of filter_events_for_user
+            # Use optimized in-memory filtering to get relevant events for this user
             filter_start_time = time.time()
             relevant_event_ids = self._get_relevant_event_ids_for_user(user_id)
             filter_time = time.time() - filter_start_time
@@ -644,26 +645,10 @@ class LogisticBaseline:
                     print(f"Found {len(relevant_event_ids)} filtered events for user")
                     print(f"Filtering time: {filter_time:.2f} seconds")
                 
-                    # DEBUG: Sample of event IDs
-                    if len(relevant_event_ids) > 0:
-                        print("\nSample filtered event IDs:")
-                        print(list(relevant_event_ids)[:5])
-                    
-                    # Print sample of user interaction event IDs
-                    print("\nSample interaction event IDs:")
-                    print(user_interactions['event'].astype(str).head())
-
-                # Debug ID matching if requested
-                if self.verbose:
-                    self._debug_id_matching(user_interactions, relevant_event_ids)
-                
-                # Normalize event IDs for consistent matching
-                user_interactions['normalized_event'] = user_interactions['event'].apply(self._normalize_id)
-                normalized_relevant_ids = {self._normalize_id(id) for id in relevant_event_ids}
-                
-                # Only keep interactions where the normalized event ID is in the filtered set
+                # Filter user interactions to only those events that pass temporal/geo filtering
+                # No need for complex normalization since we're working with consistently merged data
                 valid_interactions = user_interactions[
-                    user_interactions['normalized_event'].isin(normalized_relevant_ids)
+                    user_interactions['event_id'].astype(str).isin(relevant_event_ids)
                 ]
 
                 if not valid_interactions.empty:
@@ -674,7 +659,7 @@ class LogisticBaseline:
                         print(f"Match rate: {len(valid_interactions)}/{len(user_interactions)} = {len(valid_interactions)/len(user_interactions):.1%}")
                 else:
                     if self.verbose:
-                        print("No valid interactions found after normalization and filtering")
+                        print("No valid interactions found after filtering")
             else:
                 if self.verbose:
                     print("No events found after filtering.")
@@ -688,11 +673,9 @@ class LogisticBaseline:
                 print(f"\nFiltered down to {len(training_samples)} user-event pairs")
                 print(f"Total filtering time: {total_filtering_time:.2f} seconds")
         else:
-            training_samples = pd.DataFrame()
             if self.verbose:
                 print("\nNo valid user-event pairs found after filtering!")
-                print("This suggests a problem with event ID matching between filtered events and training data.")
-
+            
             # Create an empty dataframe with the right columns to avoid errors
             training_samples = pd.DataFrame(columns=train_df.columns)
 
@@ -701,7 +684,6 @@ class LogisticBaseline:
             positive_samples = training_samples[training_samples['interested'] == 1]
             potential_negatives = training_samples[training_samples['interested'] == 0]
 
-            # Rest of the negative sampling logic...
             n_positives = len(positive_samples)
             n_negatives = int(n_positives * negative_ratio)
 
@@ -801,30 +783,55 @@ class LogisticBaseline:
         """
         if test_data is None:
             test_data = pd.read_csv(self.test_file)
+        
+        # Merge test data with events data, just like we did with training data
+        if self.verbose:
+            print("\nMerging test data with event details...")
+        
+        # Ensure event IDs are strings for consistent matching
+        test_data['event'] = test_data['event'].astype(str)
+        self.events_df['event_id'] = self.events_df['event_id'].astype(str)
+        
+        # Merge test.csv with events.csv
+        merged_test_df = test_data.merge(
+            self.events_df,
+            left_on='event',
+            right_on='event_id',
+            how='inner'  # Only keep matches
+        )
+        
+        if self.verbose:
+            print(f"Merged {len(merged_test_df)} records from {len(test_data)} test records")
+            print(f"Match rate: {len(merged_test_df)/len(test_data)*100:.1f}%")
+            
+            # Check if merge was successful
+            if len(merged_test_df) == 0:
+                print("WARNING: No matches found after merging test data. Check if event IDs match correctly.")
+                return pd.DataFrame(columns=['user', 'event', 'predicted_probability'])
 
         # Limit users for debugging if requested
         if max_users is not None:
-            unique_users = test_data['user'].unique()
+            unique_users = merged_test_df['user'].unique()
             if len(unique_users) > max_users:
                 selected_users = np.random.choice(unique_users, max_users, replace=False)
-                test_data = test_data[test_data['user'].isin(selected_users)]
+                merged_test_df = merged_test_df[merged_test_df['user'].isin(selected_users)]
                 if self.verbose:
                     print(f"Limited test data to {max_users} users for debugging")
 
         # Filter test data just like training data
         filtered_test_pairs = []
         total_filtering_time = 0
-        total_users = len(test_data['user'].unique())
+        total_users = len(merged_test_df['user'].unique())
 
         if self.verbose:
             print(f"Filtering test data for {total_users} users...")
 
-        for i, user_id in enumerate(test_data['user'].unique()):
+        for i, user_id in enumerate(merged_test_df['user'].unique()):
             if self.verbose and i % 50 == 0:
                 print(f"Processing user {i + 1}/{total_users}...")
 
             # Get user test pairs
-            user_test_pairs = test_data[test_data['user'] == user_id]
+            user_test_pairs = merged_test_df[merged_test_df['user'] == user_id]
 
             # Use optimized in-memory filtering
             filter_start_time = time.time()
@@ -833,13 +840,9 @@ class LogisticBaseline:
             total_filtering_time += filter_time
 
             if relevant_event_ids:
-                # Normalize event IDs for consistent matching in test prediction
-                user_test_pairs['normalized_event'] = user_test_pairs['event'].apply(self._normalize_id)
-                normalized_relevant_ids = {self._normalize_id(id) for id in relevant_event_ids}
-                
-                # Filter to only valid event pairs using normalized IDs
+                # Filter test pairs directly with consistent event_id strings
                 valid_pairs = user_test_pairs[
-                    user_test_pairs['normalized_event'].isin(normalized_relevant_ids)
+                    user_test_pairs['event_id'].astype(str).isin(relevant_event_ids)
                 ]
 
                 if not valid_pairs.empty:
@@ -858,7 +861,7 @@ class LogisticBaseline:
         else:
             if self.verbose:
                 print("No valid test pairs found after filtering!")
-            filtered_test_data = pd.DataFrame(columns=test_data.columns)
+            filtered_test_data = pd.DataFrame(columns=merged_test_df.columns)
             return pd.DataFrame(columns=['user', 'event', 'predicted_probability'])
 
         # Generate features and predict
