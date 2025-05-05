@@ -24,7 +24,7 @@ class KatzPredictor(LinkPredictor):
     compute approximate Katz scores.
     """
 
-    def __init__(self, beta=0.005, max_depth=3, threshold=1e-4, fallback=False):
+    def __init__(self, beta=0.005, max_depth=3, threshold=1e-4, fallback=False, local=False, user_id=None, verbose=False, **kwargs):
         """
         Initialize the Katz predictor with given parameters.
 
@@ -39,11 +39,26 @@ class KatzPredictor(LinkPredictor):
             Minimum contribution threshold for propagation (default: 1e-4)
         fallback : bool, optional
             Flag indicating if these are fallback parameters (default: False)
+        local : bool, optional
+            Whether to use local neighborhood optimization (default: False)
+        user_id : int or str, optional
+            User ID for local neighborhood optimization (default: None)
+        verbose : bool, optional
+            Whether to print verbose output (default: False)
+        **kwargs : dict
+            Additional parameters that might be passed but not explicitly defined
         """
         self.beta = beta
         self.max_depth = max_depth
         self.threshold = threshold
         self.fallback = fallback
+        self.local = local
+        self.user_id = user_id
+        self.verbose = verbose
+        
+        # Store any additional parameters that might be passed
+        for key, value in kwargs.items():
+            setattr(self, key, value)
 
     def predict_links(self, graph, source_node, target_nodes=None, **kwargs):
         """

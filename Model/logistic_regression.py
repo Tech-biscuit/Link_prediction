@@ -11,6 +11,7 @@ import pickle
 import os
 import sys
 import re
+import random
 
 # Add Model directory to path for imports
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -178,9 +179,31 @@ class LogisticBaseline:
         # Load user demographics
         self.user_demographics, self.languages = load_user_demographics(self.users_file)
 
-        # Build user interest profiles - use merged_train_df instead of separate dataframes
+        # Build user interest profiles - ensure stem columns are preserved correctly
         params = InterestParams(decay_half_life_days=30.0, weighting="tfidf")
-        self.user_interest_profiles = build_user_profiles(self.merged_train_df, self.events_df, params)
+        
+        # First, ensure events_df has consistent column naming
+        stem_cols = [f"c_{i}" for i in range(1, 101) if f"c_{i}" in self.events_df.columns]
+        if 'c_other' in self.events_df.columns:
+            stem_cols.append('c_other')
+        
+        # Create a copy with just the needed columns to avoid name conflicts
+        events_slim = self.events_df[['event_id'] + stem_cols].copy()
+        
+        # Convert to consistent ID types
+        self.merged_train_df['event'] = self.merged_train_df['event'].astype(str)
+        events_slim['event_id'] = events_slim['event_id'].astype(str)
+        
+        if self.verbose:
+            print(f"Building user interest profiles with {len(stem_cols)} stem columns")
+            print(f"First 3 stem columns: {stem_cols[:3]}")
+        
+        self.user_interest_profiles = build_user_profiles(
+            self.merged_train_df, 
+            events_slim, 
+            params,
+            verbose=self.verbose
+        )
 
         # Instead of processing ALL events, only process those that appear in train/test
         if self.verbose:
@@ -480,7 +503,9 @@ class LogisticBaseline:
                     self.user_graph,
                     user_id,
                     {event_id: self.event_attendees[event_id]},
-                    algorithm="katz"
+                    algorithm="katz",
+                    local=True  # Enable local optimization
+                    # user_id is already passed as the second parameter
                 )
                 feature_vector['social_score'] = social_scores.get(event_id, 0.0)
             else:
@@ -490,26 +515,54 @@ class LogisticBaseline:
             if user_id in self.user_interest_profiles:
                 # Get event data for scoring
                 event_data = self._get_event_data(event_id)
+                
+                # Create dataframe with the event's data
                 event_df = pd.DataFrame([event_data])
-
-                # Ensure stem columns are present
-                stem_cols = [f"c_{i}" for i in range(1, 101)]
+                
+                # Get the stem columns that exist in the user profiles
+                stem_cols = [f"c_{i}" for i in range(1, 101) if f"c_{i}" in self.events_df.columns]
+                if 'c_other' in self.events_df.columns:
+                    stem_cols.append('c_other')
+                
+                # Ensure all required stem columns are present
                 for col in stem_cols:
                     if col not in event_df.columns:
                         event_df[col] = 0
-
-                # Add c_other if present in events_df
-                if 'c_other' in self.events_df.columns and 'c_other' not in event_df.columns:
-                    event_df['c_other'] = 0
-
+                
+                # Ensure event_id is in string format
+                event_df['event_id'] = event_df['event_id'].astype(str)
+                
+                # Create parameters with same settings as used for building profiles
+                params = InterestParams(decay_half_life_days=30.0, weighting="tfidf")
+                
+                # Debug output for interest score computation
+                if self.verbose and i % 1000 == 0:
+                    verbose_compute = True
+                    print(f"\nComputing interest score for user {user_id}, event {event_id}:")
+                    print(f"User has profile: {user_id in self.user_interest_profiles}")
+                    print(f"Event columns: {list(event_df.columns)[:10]}...")
+                    print(f"Stem columns available: {len([c for c in stem_cols if c in event_df.columns])}/{len(stem_cols)}")
+                else:
+                    verbose_compute = False
+                
+                # Compute overlap scores
                 overlap_scores = compute_interest_scores(
                     user_id,
                     self.user_interest_profiles,
                     event_df,
-                    InterestParams()
+                    params,
+                    verbose=verbose_compute
                 )
-                feature_vector['overlap_score'] = overlap_scores.get(event_id, 0.0)
+                
+                score = overlap_scores.get(event_id, 0.0)
+                feature_vector['overlap_score'] = score
+                
+                # Debug output for first few non-zero scores
+                if self.verbose and score > 0 and i < 10:
+                    print(f"Found non-zero interest score: {score:.6f} for user {user_id}, event {event_id}")
             else:
+                if self.verbose and i % 1000 == 0:
+                    print(f"User {user_id} has no interest profile")
                 feature_vector['overlap_score'] = 0.0
 
             # Temporal compatibility score
@@ -582,15 +635,29 @@ class LogisticBaseline:
                 'event': event_id_str,  # For temporal compatibility component
             }
 
-            # Include stem columns if they exist
-            stem_cols = [f"c_{i}" for i in range(1, 101)]
+            # Get the actual stem columns that exist in the events dataframe
+            stem_cols = [f"c_{i}" for i in range(1, 101) if f"c_{i}" in self.events_df.columns]
+            
+            # Include stem columns
             for col in stem_cols:
                 if col in row:
                     event_data[col] = row[col]
+                else:
+                    # Initialize with 0 if missing
+                    event_data[col] = 0
 
-            # Include c_other if it exists
-            if 'c_other' in row:
-                event_data['c_other'] = row['c_other']
+            # Include c_other if it exists in the events dataframe
+            if 'c_other' in self.events_df.columns:
+                event_data['c_other'] = row.get('c_other', 0)
+
+            # Debug stem column data
+            if self.verbose and random.random() < 0.01:  # Sample 1% of events for debugging
+                nonzero_stems = {col: val for col, val in event_data.items() 
+                                if col.startswith('c_') and val > 0}
+                if nonzero_stems:
+                    print(f"Event {event_id_str} has {len(nonzero_stems)} non-zero stem values")
+                    sample_stems = list(nonzero_stems.items())[:3]
+                    print(f"Sample stems: {sample_stems}")
 
             return event_data
 

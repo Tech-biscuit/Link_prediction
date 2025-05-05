@@ -215,11 +215,33 @@ def compute_social_scores_for_events(G, user_id, event_attendees, algorithm="kat
         print("WARNING: None of the event attendees exist in the social graph!")
         print("This will result in all zero scores.")
 
-    # Create link predictor using the factory
+    # Ensure we use local neighborhood optimization for the user
+    if 'local' not in algorithm_params:
+        algorithm_params['local'] = True
+        print(f"ENABLED local neighborhood optimization for user {user_id}")
+    
+    # Pass user_id to the link predictor to enable local optimization
+    algorithm_params['user_id'] = user_id
+    
+    # Set default parameters for better connectivity if not provided
+    if 'max_depth' not in algorithm_params:
+        algorithm_params['max_depth'] = 4
+        print(f"Setting default max_depth={algorithm_params['max_depth']} for better path coverage")
+        
+    if 'threshold' not in algorithm_params:
+        algorithm_params['threshold'] = 1e-6
+        print(f"Setting default threshold={algorithm_params['threshold']} to reduce pruning")
+        
+    if 'beta' not in algorithm_params:
+        algorithm_params['beta'] = 0.015
+        print(f"Setting default beta={algorithm_params['beta']} for stronger path contribution")
+
+    # Create link predictor using the factory with user-specific optimization
     predictor = get_link_predictor(algorithm, **algorithm_params)
 
     # Compute link prediction scores only for the relevant attendees
     start_time = time.time()
+    print(f"Running link prediction with parameters: {algorithm_params}")
     link_scores = predictor.predict_links(
         G, user_id, target_nodes=all_attendees, verbose=True
     )
@@ -231,6 +253,11 @@ def compute_social_scores_for_events(G, user_id, event_attendees, algorithm="kat
         scores_array = np.array(list(link_scores.values()))
         print(f"Score statistics: min={scores_array.min():.6f}, max={scores_array.max():.6f}, "
               f"mean={scores_array.mean():.6f}, nonzero={np.count_nonzero(scores_array)}")
+        
+        # Additional debug info for the optimization
+        print(f"Link prediction reached {np.count_nonzero(scores_array)}/{len(scores_array)} target nodes")
+        if np.count_nonzero(scores_array) == 0:
+            print("WARNING: No connections found. Local optimization may need parameter adjustments.")
     else:
         print("No scores were computed (empty result)")
 
@@ -944,54 +971,75 @@ def recommend_events(user_id, users_file, events_file, graph_file, event_attende
         print("No attendee information found for filtered events. Cannot calculate social scores.")
         return filtered_events, {}
 
-    # Step 4: Create predictor and optimize parameters if needed
-    print(f"\nStep 4: Setting up link prediction with {algorithm} algorithm")
+    # Step 4: Set up algorithm parameters for link prediction with user-specific optimization
+    print(f"\nStep 4: Setting up link prediction with {algorithm} algorithm and local optimization")
+    
+    # Ensure we're using local optimization for each user
+    algorithm_params['local'] = True
+    algorithm_params['user_id'] = user_id
+    
+    # Set improved default parameters if not explicitly provided
+    if 'max_depth' not in algorithm_params:
+        algorithm_params['max_depth'] = 4  # Increased from default 3
+    
+    if 'threshold' not in algorithm_params:
+        algorithm_params['threshold'] = 1e-6  # Reduced from default 1e-4/1e-5
+        
+    if 'beta' not in algorithm_params:
+        # Will be optimized by the local neighborhood sampler instead of setting a fixed value
+        print("Beta parameter will be dynamically optimized based on user's local network")
+
+    # Create predictor for parameter optimization
     try:
         predictor = get_link_predictor(algorithm, **algorithm_params)
-
-        # Optimize parameters if not explicitly provided
-        if 'beta' not in algorithm_params and algorithm == "katz":
-            print("Optimizing parameters for Katz computation")
-            
-            # Use local neighborhood-based parameter optimization
-            print("Using local neighborhood sampling for parameter optimization")
+        
+        # Optimize parameters using local neighborhood sampling
+        print("Using local neighborhood-based parameter optimization")
+        print(f"Initial parameters: max_depth={algorithm_params.get('max_depth')}, " +
+              f"threshold={algorithm_params.get('threshold')}, local={algorithm_params.get('local')}")
+        
+        # Run local optimization with enhanced parameters
+        optimized_params = predictor.optimize_katz_locally(
+            user_graph, 
+            user_id, 
+            initial_radius=3,  # Start with larger radius for better sampling
+            min_nodes=1500,    # Ensure sufficient nodes for accurate eigenvalue estimation
+            max_radius=5,      # Allow larger radius if needed
+            verbose=True
+        )
+        
+        # If local optimization fails, try with adjusted parameters
+        if 'fallback' in optimized_params and optimized_params['fallback']:
+            print("Local optimization resulted in fallback parameters. Retrying with adjusted values.")
+            # Try again with more aggressive parameters
             optimized_params = predictor.optimize_katz_locally(
-                user_graph, 
-                user_id, 
-                initial_radius=2,
-                min_nodes=1000,
-                max_radius=4,
+                user_graph,
+                user_id,
+                initial_radius=2,    # Start smaller but search more thoroughly
+                min_nodes=1000,      # Accept smaller but more focused subgraph
+                max_radius=4,        # Still allow some expansion
                 verbose=True
             )
             
-            # If local optimization fails or we get warnings, try with adjusted parameters
-            if 'fallback' in optimized_params and optimized_params['fallback']:
-                print("Local optimization resulted in fallback parameters. Retrying with adjusted values.")
-                # Retry with slightly modified parameters
-                optimized_params = predictor.optimize_katz_locally(
-                    user_graph,
-                    user_id,
-                    initial_radius=3,
-                    min_nodes=2000,
-                    max_radius=5,
-                    verbose=True
-                )
-            
-            # Update the predictor with optimized parameters
-            predictor = get_link_predictor(algorithm, **optimized_params)
-            # Remember the optimized parameters for later use
-            algorithm_params.update(optimized_params)
-            print(f"Using locally optimized parameters: {optimized_params}")
+        # Update algorithm parameters with optimized values
+        algorithm_params.update(optimized_params)
+        print(f"Using locally optimized parameters: {optimized_params}")
+        
     except ValueError as e:
         print(f"Error with link prediction algorithm: {e}")
-        print(f"Falling back to Katz algorithm with global parameter optimization")
-        algorithm = "katz"
-        predictor = get_link_predictor(algorithm)
-        optimized_params = predictor.optimize_parameters(user_graph, verbose=True)
-        algorithm_params.update(optimized_params)
+        print(f"Falling back to preset parameter values")
+        
+        # Use moderate preset values that work well for most cases
+        algorithm_params.update({
+            'beta': 0.015,           # Stronger path contribution
+            'max_depth': 4,          # Increased depth
+            'threshold': 1e-6,       # Reduced pruning
+            'local': True,           # Still enable local optimization
+            'fallback': True         # Mark these as fallback parameters
+        })
 
-    # Step 5: Compute social scores
-    print(f"\nStep 5: Computing social scores for filtered events using {algorithm}")
+    # Step 5: Compute social scores using the user-specific optimized parameters
+    print(f"\nStep 5: Computing social scores for filtered events using optimized {algorithm}")
     social_scores, social_details = compute_social_scores_for_events(
         user_graph,
         user_id,
@@ -999,31 +1047,28 @@ def recommend_events(user_id, users_file, events_file, graph_file, event_attende
         algorithm=algorithm,
         yes_weight=yes_weight,
         maybe_weight=maybe_weight,
-        **algorithm_params
+        **algorithm_params  # All optimized parameters are passed here
     )
     
-    # Check if we reached any target nodes
+    # Check if we reached any target nodes - if not, make one more attempt with aggressive parameters
     non_zero_scores = sum(1 for score in social_scores.values() if score > 0)
-    if non_zero_scores == 0 and algorithm == "katz":
-        print("\nWARNING: No target nodes were reached. This likely indicates parameter issues.")
-        print("Retrying with adjusted parameters (increased beta, reduced threshold)...")
+    if non_zero_scores == 0:
+        print("\nWARNING: No target nodes were reached despite optimization. Making one final attempt.")
         
-        # Create a new predictor with adjusted parameters
-        fallback_params = {
-            "beta": min(algorithm_params.get("beta", 0.01) * 2.0, 0.1),  # Double beta but cap at 0.1
-            "max_depth": algorithm_params.get("max_depth", 3) + 1,       # Increase max_depth
-            "threshold": algorithm_params.get("threshold", 1e-5) / 10.0   # Reduce threshold by 10x
+        # Create a new predictor with very aggressive parameters for maximum reach
+        final_attempt_params = {
+            "beta": 0.02,          # Very strong path contribution (close to stability limit)
+            "max_depth": 5,        # Maximum reasonable depth
+            "threshold": 1e-8,     # Minimal pruning
+            "user_id": user_id,    # Still use user-specific context
+            "local": True          # Still enable local optimization
         }
         
-        print(f"Original parameters: beta={algorithm_params.get('beta', 0.01)}, " +
-              f"max_depth={algorithm_params.get('max_depth', 3)}, " +
-              f"threshold={algorithm_params.get('threshold', 1e-5)}")
-        print(f"Adjusted parameters: beta={fallback_params['beta']}, " +
-              f"max_depth={fallback_params['max_depth']}, " +
-              f"threshold={fallback_params['threshold']}")
+        print(f"Final attempt parameters: beta={final_attempt_params['beta']}, " +
+              f"max_depth={final_attempt_params['max_depth']}, " +
+              f"threshold={final_attempt_params['threshold']}")
               
-        # Use new parameters for a second attempt
-        fallback_predictor = get_link_predictor(algorithm, **fallback_params)
+        # Use the aggressive parameters for a final attempt
         social_scores, social_details = compute_social_scores_for_events(
             user_graph,
             user_id,
@@ -1031,12 +1076,16 @@ def recommend_events(user_id, users_file, events_file, graph_file, event_attende
             algorithm=algorithm,
             yes_weight=yes_weight,
             maybe_weight=maybe_weight,
-            **fallback_params
+            **final_attempt_params
         )
         
-        # Check if second attempt succeeded
+        # Check if final attempt succeeded
         non_zero_scores = sum(1 for score in social_scores.values() if score > 0)
-        print(f"Fallback attempt reached {non_zero_scores} target nodes")
+        print(f"Final attempt reached {non_zero_scores} target nodes")
+        
+        # Update algorithm_params for later use if successful
+        if non_zero_scores > 0:
+            algorithm_params.update(final_attempt_params)
 
     # Normalize social scores before combining
     normalized_social_scores = normalize_social_scores(social_scores)
