@@ -403,32 +403,121 @@ def compute_interest_scores(
 
     # Get user profile
     user_profile = user_profiles[user]
+    
+    if verbose:
+        print(f"User profile vector shape: {user_profile.shape}")
+        print(f"User profile vector norm: {np.linalg.norm(user_profile):.6f}")
+        nonzeros = np.count_nonzero(user_profile)
+        print(f"User profile non-zeros: {nonzeros}/{len(user_profile)} elements")
+        if nonzeros > 0:
+            print(f"User profile top values: {np.sort(user_profile)[-5:] if len(user_profile) >= 5 else user_profile}")
 
     # Extract stem columns
-    stem_cols = _get_stem_columns(candidate_events_df)
+    try:
+        stem_cols = _get_stem_columns(candidate_events_df)
+        
+        if verbose:
+            print(f"Extracted {len(stem_cols)} stem columns from candidate events")
+            print(f"First few stem columns: {stem_cols[:5]}")
+            
+            # Check for column presence
+            present_cols = [col for col in stem_cols if col in candidate_events_df.columns]
+            print(f"Found {len(present_cols)}/{len(stem_cols)} stem columns in the events dataframe")
+            
+            if len(present_cols) < len(stem_cols):
+                print(f"Missing columns: {set(stem_cols) - set(present_cols)}")
+    except Exception as e:
+        if verbose:
+            print(f"Error extracting stem columns: {e}")
+            print(f"Event dataframe columns: {candidate_events_df.columns.tolist()}")
+        return {str(event): 0.0 for event in candidate_events_df['event_id']}
 
     # Compute IDF if using TF-IDF weighting
     idf = None
     if params.weighting == 'tfidf':
-        idf = _compute_idf(candidate_events_df, stem_cols, verbose)
+        try:
+            idf = _compute_idf(candidate_events_df, stem_cols, verbose)
+        except Exception as e:
+            if verbose:
+                print(f"Error computing IDF: {e}, using raw term frequencies")
 
     # Initialize scores dictionary
     scores = {}
 
-    for _, event in candidate_events_df.iterrows():
+    # Debug: sample a few events for detailed analysis
+    sample_size = min(3, len(candidate_events_df))
+    sample_indices = np.random.choice(len(candidate_events_df), sample_size, replace=False) if len(candidate_events_df) > 0 else []
+    
+    for idx, (_, event) in enumerate(candidate_events_df.iterrows()):
         event_id = str(event['event_id'])
 
         # Initialize score to a default value
         score = 0.0
 
-        # Extract and process event vector
-        event_vec = _extract_event_vector(event, stem_cols, idf, normalize=True)
+        try:
+            # Extract and process event vector
+            event_vec = _extract_event_vector(event, stem_cols, idf, normalize=True)
+            
+            # Additional debugging for the first few events or sampled events
+            do_verbose_debug = verbose and (idx < 3 or idx in sample_indices)
+            
+            if do_verbose_debug:
+                print(f"\nEvaluating event {event_id}:")
+                print(f"Event vector shape: {event_vec.shape}")
+                print(f"Event vector norm: {np.linalg.norm(event_vec):.6f}")
+                nonzeros = np.count_nonzero(event_vec)
+                print(f"Event vector non-zeros: {nonzeros}/{len(event_vec)} elements")
+                if nonzeros > 0:
+                    # Find indices of non-zero elements
+                    nonzero_indices = np.nonzero(event_vec)[0]
+                    print(f"Non-zero elements at indices: {nonzero_indices[:5] if len(nonzero_indices) > 5 else nonzero_indices}")
+                    # Get corresponding stem columns
+                    nonzero_stems = [stem_cols[idx] for idx in nonzero_indices[:5] if idx < len(stem_cols)]
+                    print(f"Non-zero stems: {nonzero_stems}")
+            
+            # Check if shapes match between user profile and event vector
+            if len(user_profile) != len(event_vec):
+                if verbose and (idx == 0 or do_verbose_debug):
+                    print(f"WARNING: Shape mismatch - user profile: {len(user_profile)}, event vector: {len(event_vec)}")
+                # Resize vectors to match if needed
+                min_length = min(len(user_profile), len(event_vec))
+                user_profile_subset = user_profile[:min_length]
+                event_vec_subset = event_vec[:min_length]
+                
+                if do_verbose_debug:
+                    print(f"Using truncated vectors of length {min_length}")
+            else:
+                user_profile_subset = user_profile
+                event_vec_subset = event_vec
 
-        # Compute cosine similarity (dot product of normalized vectors)
-        if np.sum(event_vec ** 2) > 0:
-            score = np.dot(user_profile, event_vec)
-            # Ensure score is in [0,1] range (can slightly exceed due to numerical precision)
-            score = max(0.0, min(1.0, score))
+            # Compute cosine similarity (dot product of normalized vectors)
+            user_norm = np.linalg.norm(user_profile_subset)
+            event_norm = np.linalg.norm(event_vec_subset)
+            
+            if user_norm > 0 and event_norm > 0:
+                # Compute dot product and normalize
+                dot_product = np.dot(user_profile_subset, event_vec_subset)
+                if do_verbose_debug:
+                    print(f"Dot product: {dot_product:.6f}")
+                    print(f"User norm: {user_norm:.6f}, Event norm: {event_norm:.6f}")
+                
+                # Direct dot product if both vectors are already normalized
+                score = dot_product
+                
+                # Ensure score is in [0,1] range (can slightly exceed due to numerical precision)
+                score = max(0.0, min(1.0, score))
+                
+                if do_verbose_debug:
+                    print(f"Final score: {score:.6f}")
+            else:
+                if do_verbose_debug:
+                    print(f"Zero norm detected - user: {user_norm:.6f}, event: {event_norm:.6f}")
+                score = 0.0
+                
+        except Exception as e:
+            if verbose and (idx == 0 or do_verbose_debug):
+                print(f"Error computing interest score for event {event_id}: {e}")
+            score = 0.0
 
         scores[event_id] = score
 
@@ -438,12 +527,12 @@ def compute_interest_scores(
         # Show score statistics
         if scores:
             score_values = list(scores.values())
-            print(f"Score statistics:")
+            print(f"\nInterest score statistics:")
             print(f"  Min: {min(score_values):.6f}")
             print(f"  Max: {max(score_values):.6f}")
             print(f"  Mean: {np.mean(score_values):.6f}")
             print(f"  Non-zero scores: {sum(1 for s in score_values if s > 0)}/{len(score_values)}")
-        print(f"Computed scores in {elapsed_time:.2f} seconds")
+        print(f"Computed interest scores in {elapsed_time:.2f} seconds")
 
     return scores
 

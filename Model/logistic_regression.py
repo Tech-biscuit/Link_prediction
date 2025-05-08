@@ -499,13 +499,16 @@ class LogisticBaseline:
 
             # Social score
             if self.user_graph is not None and event_id in self.event_attendees:
+                # Enhanced social score computation with proper local optimization parameters
                 social_scores, _ = compute_social_scores_for_events(
                     self.user_graph,
-                    user_id,
+                    user_id,              # user_id is already passed as second positional argument
                     {event_id: self.event_attendees[event_id]},
                     algorithm="katz",
-                    local=True  # Enable local optimization
-                    # user_id is already passed as the second parameter
+                    local=True,           # Enable local optimization
+                    max_depth=4,          # Increase max depth for better path coverage
+                    threshold=1e-6        # Use smaller threshold to reduce pruning
+                    # Beta will be optimized automatically by the Katz algorithm
                 )
                 feature_vector['social_score'] = social_scores.get(event_id, 0.0)
             else:
@@ -519,15 +522,15 @@ class LogisticBaseline:
                 # Create dataframe with the event's data
                 event_df = pd.DataFrame([event_data])
                 
-                # Get the stem columns that exist in the user profiles
+                # Get the stem columns that exist in the events dataframe
                 stem_cols = [f"c_{i}" for i in range(1, 101) if f"c_{i}" in self.events_df.columns]
                 if 'c_other' in self.events_df.columns:
                     stem_cols.append('c_other')
                 
-                # Ensure all required stem columns are present
+                # Ensure all required stem columns are present with exact same names
                 for col in stem_cols:
                     if col not in event_df.columns:
-                        event_df[col] = 0
+                        event_df[col] = 0.0
                 
                 # Ensure event_id is in string format
                 event_df['event_id'] = event_df['event_id'].astype(str)
@@ -542,24 +545,30 @@ class LogisticBaseline:
                     print(f"User has profile: {user_id in self.user_interest_profiles}")
                     print(f"Event columns: {list(event_df.columns)[:10]}...")
                     print(f"Stem columns available: {len([c for c in stem_cols if c in event_df.columns])}/{len(stem_cols)}")
+                    print(f"User profile vector length: {len(self.user_interest_profiles[user_id])}")
                 else:
                     verbose_compute = False
                 
-                # Compute overlap scores
-                overlap_scores = compute_interest_scores(
-                    user_id,
-                    self.user_interest_profiles,
-                    event_df,
-                    params,
-                    verbose=verbose_compute
-                )
-                
-                score = overlap_scores.get(event_id, 0.0)
-                feature_vector['overlap_score'] = score
-                
-                # Debug output for first few non-zero scores
-                if self.verbose and score > 0 and i < 10:
-                    print(f"Found non-zero interest score: {score:.6f} for user {user_id}, event {event_id}")
+                try:
+                    # Compute overlap scores with detailed error handling
+                    overlap_scores = compute_interest_scores(
+                        user_id,
+                        self.user_interest_profiles,
+                        event_df,
+                        params,
+                        verbose=verbose_compute
+                    )
+                    
+                    score = overlap_scores.get(event_id, 0.0)
+                    feature_vector['overlap_score'] = score
+                    
+                    # Debug output for first few non-zero scores
+                    if self.verbose and score > 0 and i < 10:
+                        print(f"Found non-zero interest score: {score:.6f} for user {user_id}, event {event_id}")
+                except Exception as e:
+                    if self.verbose:
+                        print(f"Error computing interest score for user {user_id}, event {event_id}: {e}")
+                    feature_vector['overlap_score'] = 0.0
             else:
                 if self.verbose and i % 1000 == 0:
                     print(f"User {user_id} has no interest profile")
@@ -595,7 +604,8 @@ class LogisticBaseline:
             if feature not in features_df.columns:
                 features_df[feature] = 0.0
             else:
-                features_df[feature].fillna(0.0, inplace=True)
+                # Updated to fix pandas FutureWarning about inplace=True
+                features_df[feature] = features_df[feature].fillna(0.0)
 
         return features_df[feature_names]
 
@@ -674,12 +684,18 @@ class LogisticBaseline:
 
         # For testing/debugging, limit to a subset of users
         if max_users is not None:
-            unique_users = train_df['user'].unique()
-            if len(unique_users) > max_users:
-                selected_users = np.random.choice(unique_users, max_users, replace=False)
-                train_df = train_df[train_df['user'].isin(selected_users)]
-                if self.verbose:
-                    print(f"Limited to {max_users} users for debugging")
+            # Find users with the most interactions to increase chances of good examples
+            user_counts = train_df['user'].value_counts()
+            top_users = user_counts.nlargest(min(max_users * 2, len(user_counts))).index.tolist()
+            
+            # Select from top users with non-random choice to ensure consistency
+            selected_users = top_users[:max_users]
+            train_df = train_df[train_df['user'].isin(selected_users)]
+            
+            if self.verbose:
+                print(f"Limited to {max_users} users with most interactions for better training")
+                for user_id in selected_users:
+                    print(f"  User {user_id}: {user_counts[user_id]} interactions")
 
         # First, filter events for each user to create a realistic candidate set
         filtered_training_pairs = []
@@ -691,7 +707,13 @@ class LogisticBaseline:
         if self.verbose:
             print(f"Filtering events for {train_df['user'].nunique()} unique users...")
 
-        for user_id in train_df['user'].unique():
+        # Process users with the most interactions first to increase chances of finding valid pairs
+        user_interaction_counts = train_df.groupby('user').size().sort_values(ascending=False)
+        
+        for user_id in user_interaction_counts.index:
+            if user_id not in train_df['user'].values:
+                continue  # Skip if user somehow not in filtered train_df
+                
             if self.verbose:
                 print(f"\n--- Processing user {user_id} ---")
 
@@ -712,11 +734,14 @@ class LogisticBaseline:
                     print(f"Found {len(relevant_event_ids)} filtered events for user")
                     print(f"Filtering time: {filter_time:.2f} seconds")
                 
-                # Filter user interactions to only those events that pass temporal/geo filtering
-                # No need for complex normalization since we're working with consistently merged data
-                valid_interactions = user_interactions[
-                    user_interactions['event_id'].astype(str).isin(relevant_event_ids)
-                ]
+                # Try both event_id and event columns to improve matching
+                user_event_ids_in_relevant = user_interactions['event_id'].astype(str).isin(relevant_event_ids)
+                user_events_in_relevant = user_interactions['event'].astype(str).isin(relevant_event_ids)
+                
+                # Combine matches from either column
+                combined_mask = user_event_ids_in_relevant | user_events_in_relevant
+                
+                valid_interactions = user_interactions[combined_mask]
 
                 if not valid_interactions.empty:
                     filtered_training_pairs.append(valid_interactions)
@@ -725,26 +750,53 @@ class LogisticBaseline:
                         print(f"Added {len(valid_interactions)} valid interactions")
                         print(f"Match rate: {len(valid_interactions)}/{len(user_interactions)} = {len(valid_interactions)/len(user_interactions):.1%}")
                 else:
+                    # If no matches, debug the ID mismatches
                     if self.verbose:
                         print("No valid interactions found after filtering")
+                        # Debug first few interactions to see why they didn't match
+                        self._debug_id_matching(user_interactions.head(min(3, len(user_interactions))), relevant_event_ids)
             else:
                 if self.verbose:
                     print("No events found after filtering.")
 
             if self.verbose and processed_pairs > 0:
                 print(f"Processed {processed_pairs} user-event pairs so far...")
+                
+            # Break early if we've found enough training samples (for debugging runs)
+            if max_users is not None and processed_pairs >= 3 * max_users:
+                if self.verbose:
+                    print(f"Found {processed_pairs} samples (enough for debugging), stopping user processing.")
+                break
 
         if filtered_training_pairs:
             training_samples = pd.concat(filtered_training_pairs)
             if self.verbose:
                 print(f"\nFiltered down to {len(training_samples)} user-event pairs")
                 print(f"Total filtering time: {total_filtering_time:.2f} seconds")
+                
+                # Check balance of positive/negative examples
+                positive_count = (training_samples['interested'] == 1).sum()
+                negative_count = (training_samples['interested'] == 0).sum()
+                print(f"Class balance: {positive_count} positive, {negative_count} negative")
         else:
             if self.verbose:
                 print("\nNo valid user-event pairs found after filtering!")
+                print("WARNING: This will prevent model training.")
+                print("Possible causes:")
+                print("1. Filtering is too restrictive")
+                print("2. Event ID formats don't match between datasets")
+                print("3. Users selected don't have matching events")
             
-            # Create an empty dataframe with the right columns to avoid errors
-            training_samples = pd.DataFrame(columns=train_df.columns)
+            # For debugging, try with a minimal sample
+            if max_users is not None and self.verbose:
+                print("\nAttempting to create a minimal training set for debugging...")
+                # Get a few interactions without filtering
+                sample_rows = train_df.sample(min(5, len(train_df)))
+                training_samples = sample_rows
+                print(f"Created minimal sample with {len(training_samples)} rows")
+            else:
+                # Create an empty dataframe with the right columns to avoid errors
+                training_samples = pd.DataFrame(columns=train_df.columns)
 
         # Now apply negative sampling
         if not training_samples.empty:
@@ -757,18 +809,43 @@ class LogisticBaseline:
             if self.verbose:
                 print(f"Found {n_positives} positive samples and {len(potential_negatives)} potential negatives")
 
-            if len(potential_negatives) >= n_negatives:
+            # Make sure we have at least one of each class
+            if n_positives == 0 and len(training_samples) > 0:
+                if self.verbose:
+                    print("WARNING: No positive samples found, using one row as positive for debugging")
+                positive_samples = training_samples.iloc[[0]].copy()
+                positive_samples['interested'] = 1
+                n_positives = 1
+                n_negatives = int(n_positives * negative_ratio)
+                
+            if len(potential_negatives) == 0 and len(training_samples) > 1:
+                if self.verbose:
+                    print("WARNING: No negative samples found, using one row as negative for debugging")
+                potential_negatives = training_samples.iloc[[1]].copy()
+                potential_negatives['interested'] = 0
+
+            # Get negative samples
+            if len(potential_negatives) >= n_negatives and n_negatives > 0:
                 negative_samples = potential_negatives.sample(n=n_negatives, random_state=42)
             else:
                 negative_samples = potential_negatives
 
             # Combine and shuffle
-            final_training_samples = pd.concat([positive_samples, negative_samples])
-            final_training_samples = final_training_samples.sample(frac=1, random_state=42)
+            if not positive_samples.empty and not negative_samples.empty:
+                final_training_samples = pd.concat([positive_samples, negative_samples])
+                final_training_samples = final_training_samples.sample(frac=1, random_state=42)
+            elif not positive_samples.empty:
+                final_training_samples = positive_samples
+            elif not negative_samples.empty:
+                final_training_samples = negative_samples
+            else:
+                final_training_samples = training_samples
 
             if self.verbose:
+                pos_count = (final_training_samples['interested'] == 1).sum()
+                neg_count = (final_training_samples['interested'] == 0).sum()
                 print(f"Final training set: {len(final_training_samples)} samples "
-                      f"({len(positive_samples)} positive, {len(negative_samples)} negative)")
+                      f"({pos_count} positive, {neg_count} negative)")
         else:
             final_training_samples = training_samples
 

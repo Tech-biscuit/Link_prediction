@@ -232,9 +232,8 @@ def compute_social_scores_for_events(G, user_id, event_attendees, algorithm="kat
         algorithm_params['threshold'] = 1e-6
         print(f"Setting default threshold={algorithm_params['threshold']} to reduce pruning")
         
-    if 'beta' not in algorithm_params:
-        algorithm_params['beta'] = 0.015
-        print(f"Setting default beta={algorithm_params['beta']} for stronger path contribution")
+    # We don't set a default beta here anymore because it will be computed optimally
+    # for each user automatically in the KatzPredictor's local optimization
 
     # Create link predictor using the factory with user-specific optimization
     predictor = get_link_predictor(algorithm, **algorithm_params)
